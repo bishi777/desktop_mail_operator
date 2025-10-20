@@ -127,7 +127,7 @@ while True:
         func.send_error(name_on_pcmax[0].text, f"リンクルチェックメール、足跡がえしの処理中に再ログインしました")   
       name_on_pcmax = name_on_pcmax[0].text
       now = datetime.now()
-      print(f"~~~~~~~~~~~~{name_on_pcmax}~~~~~~~~~~~~{now.strftime('%Y-%m-%d %H:%M:%S')}~~~~~~~~~~~~")  
+      print(f"~~~~~~~~~~~~{idx+1}キャラ目:{name_on_pcmax}~~~~~~~~~~~~{now.strftime('%Y-%m-%d %H:%M:%S')}~~~~~~~~~~~~")  
     except Exception as e:
       print(f"~~~~~❌ ログインの操作でエラー: {e}")
       traceback.print_exc()  
@@ -215,7 +215,7 @@ while True:
     if wait_cnt % 6 == 0:
       print(f"待機中~~ {elapsed_time} ")
     wait_cnt += 1
-  print("<<<<<<<<<<<<<ループ折り返し>>>>>>>>>>>>>>>>>>>>>")
+  print("🏁<<<<<<<<<<<<<ループ折り返し>>>>>>>>>>>>>>>>>>>>>🏁")
   elapsed_time = time.time() - start_loop_time  # 経過時間を計算する   
   minutes, seconds = divmod(int(elapsed_time), 60)
   print(f"タイム: {minutes}分{seconds}秒")  
