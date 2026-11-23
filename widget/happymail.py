@@ -722,7 +722,14 @@ def start_the_drivers_login(mail_info, happymail_list, headless, base_path, tab)
     print("エラーが発生しました:", e)
     traceback.print_exc()
   
-def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_message, fst_message, post_return_message, second_message, conditions_message, confirmation_mail, mail_img, gmail_address, gmail_password, return_check_cnt, android,  chara_prompt, post_title=""):
+def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_message, fst_message, post_return_message, second_message, conditions_message, confirmation_mail, mail_img, gmail_address, gmail_password, return_check_cnt, android,  chara_prompt, post_title="", stats=None):
+    """stats に dict を渡すと、進捗報告用に件数を足し込む
+    （check_first / check_second / gmail_condition / check_more / ng_ignore と、
+    最後に処理したメールの到着時刻 check_date）。"""
+    def _count(key):
+      if stats is not None:
+        stats[key] = stats.get(key, 0) + 1
+
     return_list = []
     new_mail_cnt = 0
     loop_cnt = 0
@@ -778,7 +785,11 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             for_minutes_passed = elapsed_time >= timedelta(minutes=4)
         # if True:
         if for_minutes_passed:
-          print("4分以上経過しているメッセージあり")  
+          print("4分以上経過しているメッセージあり")
+          if stats is not None and arrival_datetime is not None:
+            prev = stats.get("check_date")
+            if prev is None or arrival_datetime > prev:
+              stats["check_date"] = arrival_datetime
           user_name = new_mail[new_mail_cnt].find_element(By.CLASS_NAME, value="ds_message_name__item").text
           # 年齢チェック
           user_age = new_mail[new_mail_cnt].find_element(By.CLASS_NAME, value="ds_message_pref")
@@ -847,6 +858,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             if ng:
               print(f"🚫受信メッセージにNGワード『{ng}』を検出 → 返信せず無視登録します")
               regist_ignore_user(driver, wait, user_name)
+              _count("ng_ignore")
               return_list.append(
                 f"{name}happymail,{login_id}:{password}\n{user_name}\n"
                 f"【NGワード「{ng}」のため返信せず無視登録】\n{received_message}")
@@ -903,6 +915,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
                     
                     func.send_conditional(user_name, user_address, gmail_address, gmail_password, conditions_message, site)
                     print(f"{user_name}にアドレス内1stメールを送信しました")
+                    _count("gmail_condition")
                   except Exception:
                     print(f"{name} アドレス内1stメールの送信に失敗しました")
                     error = traceback.format_exc()
@@ -1033,7 +1046,9 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               # 一覧に戻って new_mail を取り直すまでが1件分の処理なので、
               # 飛ばすと同じメールを延々と処理してしまう）。
               fst_sent = send_message_text(driver, wait, name, send_message)
-              if not fst_sent:
+              if fst_sent:
+                _count("check_first")
+              else:
                 print(f"  [{name}] 1通目の送信に失敗しました: {user_name}")
               # 送信内容が画面に反映されるまでリロードして待つ。
               # send_message_text が送信済みを確認しているので、
@@ -1078,12 +1093,15 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
                 receive_text = (driver.execute_script("return arguments[0].textContent;", receive_contents) or receive_contents.text or "").strip()
                 return_message = f"{name}happymail,{login_id}:{password}\n{user_name}「{receive_text}」"
                 return_list.append(return_message)
+                _count("check_more")
               if send_message:
                 # 送信ボタンが画面外で空振りすることがあるため、
                 # 入力欄が空になるまで押し直す共通処理を使う。
                 # 失敗しても continue しない（同じメールの再処理になるため）。
                 second_sent = send_message_text(driver, wait, name, send_message)
-                if not second_sent:
+                if second_sent:
+                  _count("check_second")
+                else:
                   print(f"  [{name}] 2通目の送信に失敗しました: {user_name}")
                 # 送信内容が画面に反映されるまでリロードして待つ（送れていなければ待たない）
                 send_msg_elem = driver.find_elements(By.CLASS_NAME, value="message__block__body__text--female")
@@ -1108,6 +1126,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               receive_text = (driver.execute_script("return arguments[0].textContent;", receive_contents) or receive_contents.text or "").strip()
               return_message = f"{name}happymail,{login_id}:{password}\n{user_name}「{receive_text}」"
               return_list.append(return_message)
+              _count("check_more")
               # みちゃいや
               try:
                 plus_icon_parent = driver.find_elements(By.CLASS_NAME, value="message__form__action")
@@ -2114,7 +2133,9 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
   if send_cnt == matching_counted:
-    return matching_counted
+    # 以前は matching_counted を int で返していたが、呼び出し元は [0][1][2] で
+    # 件数を読むので落ちる上、タイプ返しの件数が消えて進捗報告に載らなかった
+    return [matching_counted, type_counted or 0, 0, matching_limit_flug, True]
   # 合計上限をタイプ返しで使い切った場合は足跡返しを行わない
   if total_limit is not None and return_foot_cnt <= 0:
     print(f"合計上限{total_limit}件に達したため足跡返しをスキップします")
