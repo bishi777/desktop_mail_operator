@@ -146,16 +146,40 @@ def _format_check_date(v) -> str:
     return str(v)
 
 
-def format_progress_mail(report_dict: dict, now: datetime) -> str:
+# 進捗報告メールに載せる項目。(キー, 表示名) を1行にまとめる組ごとに並べる。
+# PCMAX（既定）: FST=初メール送信, RF=足跡返しメール,
+#   1stChk/2ndChk=新着に1通目/2通目を返した数, Gmail条件=アドレスに条件メールを送った数,
+#   More=3通目以降で通知だけした数
+PROGRESS_METRICS_PCMAX = [
+    [("fst", "FST"), ("rf", "RF")],
+    [("check_first", "1stChk"), ("check_second", "2ndChk")],
+    [("gmail_condition", "Gmail条件"), ("check_more", "More")],
+]
+# ハッピーメール: タイプ返し/足跡返し/マッチング返しは happymail.return_footpoint の送信数、
+#   NG無視は受信メッセージのNGワードで返信せず無視登録した数。他は PCMAX と同じ意味
+PROGRESS_METRICS_HAPPYMAIL = [
+    [("type_return", "タイプ返し"), ("foot_return", "足跡返し"), ("matching_return", "マッチング返し")],
+    [("check_first", "1stChk"), ("check_second", "2ndChk")],
+    [("gmail_condition", "Gmail条件"), ("check_more", "More"), ("ng_ignore", "NG無視")],
+]
+
+
+def progress_metric_keys(metrics=None):
+    return [k for group in (metrics or PROGRESS_METRICS_PCMAX) for k, _ in group]
+
+
+def format_progress_mail(report_dict: dict, now: datetime, metrics=None) -> str:
     """
     report_dict 例:
       {
         'りな': {
           'fst': 8, 'rf': 0, 'check_first': 0, 'check_second': 2,
-          'gmail_condition': 1, 'check_more': 0, 'check_date': None|datetime|date|int|str
+          'gmail_condition': 1, 'check_more': 0, 'check_date': None|datetime|date|int|str,
+          'ports': ['9222'],   # 任意。あればキャラ名の右に表示する
         },
         ...
       }
+    metrics: 載せる項目（PROGRESS_METRICS_*）。省略時は PCMAX の項目。
     旧仕様（report_dict[name] が int）の場合は fst として扱う。
     """
     def get(d, k, default=0):
@@ -168,16 +192,8 @@ def format_progress_mail(report_dict: dict, now: datetime) -> str:
         # 旧仕様: report_dict[name] が int の時、fst とみなす
         return int(d) if (k == "fst" and isinstance(d, int)) else default
 
-    keys = ["fst", "rf", "check_first", "check_second", "gmail_condition", "check_more"]
-    labels = {
-        "fst": "FST",
-        "rf": "RF",
-        "check_first": "1stChk",
-        "check_second": "2ndChk",
-        "gmail_condition": "Gmail条件",
-        "check_more": "More",
-        "check_date": "最終チェック",
-    }
+    metrics = metrics or PROGRESS_METRICS_PCMAX
+    keys = progress_metric_keys(metrics)
 
     # 合計（check_date は集計対象外）
     totals = {k: 0 for k in keys}
@@ -185,15 +201,10 @@ def format_progress_mail(report_dict: dict, now: datetime) -> str:
         for k in keys:
             totals[k] += get(v, k)
 
-    lines = [
-        # f"PCMAXの進捗報告",
-        # "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
-        "📊 概要（合計）",
-        f"- {labels['fst']}: {totals['fst']} / {labels['rf']}: {totals['rf']}",
-        f"- {labels['check_first']}: {totals['check_first']} / {labels['check_second']}: {totals['check_second']}",
-        f"- {labels['gmail_condition']}: {totals['gmail_condition']} / {labels['check_more']}: {totals['check_more']}",
-        "",
-    ]
+    lines = ["📊 概要（合計）"]
+    for group in metrics:
+        lines.append("- " + " / ".join(f"{label}: {totals[k]}" for k, label in group))
+    lines.append("")
 
     def ja_key(s: str) -> str:
         s = unicodedata.normalize("NFKC", s or "")
@@ -207,20 +218,14 @@ def format_progress_mail(report_dict: dict, now: datetime) -> str:
     lines.append("👤 キャラ別")
     for name in sorted(report_dict.keys(), key=ja_key):
         v = report_dict[name]
-        fst   = get(v, "fst")
-        rf    = get(v, "rf")
-        c1    = get(v, "check_first")
-        c2    = get(v, "check_second")
-        gml   = get(v, "gmail_condition")
-        more  = get(v, "check_more")
         cdate = _format_check_date(v.get("check_date") if isinstance(v, dict) else None)
-
-        lines.append(
-            f"・{name}  |  {labels['fst']} {fst} / {labels['rf']} {rf}  |  "
-            f"{labels['check_first']} {c1} / {labels['check_second']} {c2}  |  "
-            f"{labels['gmail_condition']} {gml} / {labels['check_more']} {more}  |  "
-            f"{labels['check_date']} {cdate}"
-        )
+        ports = v.get("ports") if isinstance(v, dict) else None
+        port_label = f" ({', '.join(str(p) for p in ports)})" if ports else ""
+        groups = [
+            " / ".join(f"{label} {get(v, k)}" for k, label in group)
+            for group in metrics
+        ]
+        lines.append(f"・{name}{port_label}  |  " + "  |  ".join(groups) + f"  |  最終チェック {cdate}")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)

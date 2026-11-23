@@ -19,6 +19,9 @@ import re
 from widget.human_input import make_driver
 
 POST_SLOTS = [(6, 30), (9, 0), (17, 0), (20, 0)]
+# 進捗報告を締める時刻（PCMAX・ハッピーメール共通）
+REPORT_HOURS = (10, 14, 18, 22)
+HAPPY_METRIC_KEYS = func.progress_metric_keys(func.PROGRESS_METRICS_HAPPYMAIL)
 
 # --- ハッピーメール巡回の設定 ---
 HAPPY_TOP_URL = "https://happymail.co.jp/sp/app/html/mbmenu.php"
@@ -33,8 +36,8 @@ HAPPY_RETURNFOOT_DAILY_LIMIT = 30  # 足跡返しの1日上限
 # タイプ返し・足跡返しの実行間隔。1ループ=約10分なので 2 で約20分おき。
 HAPPY_REPLY_EVERY_N_ROLL = 2
 
-def reset_metrics_keep_check_date(d: dict) -> dict:
-    metric_keys = ["fst", "rf", "check_first", "check_second", "gmail_condition", "check_more"]
+def reset_metrics_keep_check_date(d: dict, metric_keys=None) -> dict:
+    metric_keys = metric_keys or func.progress_metric_keys(func.PROGRESS_METRICS_PCMAX)
     new_d = {}
     for name, v in (d or {}).items():
         if isinstance(v, dict):
@@ -122,7 +125,15 @@ def count_reply_result(result):
   return 0
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter):
+def split_reply_result(result):
+  """return_footpoint() の戻り値を (マッチング返し, タイプ返し, 足跡返し) の件数に分ける（進捗報告用）。"""
+  if isinstance(result, (list, tuple)):
+    vals = [(result[i] if len(result) > i else 0) or 0 for i in range(3)]
+    return tuple(v if isinstance(v, int) else 0 for v in vals)
+  return (0, 0, 0)
+
+
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None):
   """ハッピーメールのタブを巡回して メールチェック → タイプ返し/足跡返し → タイプ付け/足跡付け を行う。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
@@ -131,7 +142,11 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
 
   happy_daily_counter: キャラごとのタイプ返し＋足跡返しの日次実績 {name: {"date", "count"}}。
                        呼び出し元で保持し、日付が変わると自動的にリセットされる。
+  happy_report: 6時間進捗報告の集計 {name: {項目: 件数, "check_date": ...}}。
+                呼び出し元で保持し、締めのたびにリセットされる。
   """
+  if happy_report is None:
+    happy_report = {}
   if not happy_chara_by_name:
     return
   handles = driver.window_handles
@@ -171,6 +186,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
       print(f"[happy] キャラデータに {name} が見つかりません（タブをスキップ）")
       continue
     print(f"~~~~~~~~~~~[happy] {name}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")
+    stats = happy_report.setdefault(name, dict({k: 0 for k in HAPPY_METRIC_KEYS}, check_date=None))
 
     login_id = chara["login_id"]
     password = chara["password"]
@@ -195,7 +211,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           fst_message, post_return_message, second_message, conditions_message,
           confirmation_mail, return_foot_img, gmail_address, gmail_password,
           HAPPY_RETURN_CHECK_CNT, False, chara_prompt,
-          post_title=post_title,
+          post_title=post_title, stats=stats,
         )
         print("新着メールチェック終了💌")
         if happymail_new:
@@ -249,6 +265,10 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           )
           sent = count_reply_result(result)
           happy_daily_add(happy_daily_counter, name, today, sent)
+          matching_n, type_n, foot_n = split_reply_result(result)
+          stats["matching_return"] += matching_n
+          stats["type_return"] += type_n
+          stats["foot_return"] += foot_n
           print(f"[happy] タイプ返し・足跡返し終了 今回{sent}件 / 本日{happy_daily_used(happy_daily_counter, name, today)}件🏃‍♀️")
         except Exception as e:
           print(f"[happy] {name}❌ タイプ返し・足跡返しでエラー: {type(e).__name__}: {e}")
@@ -404,6 +424,14 @@ def main_syori():
   happy_daily_counter = {}
   # 6時間進捗報告を全ポート分まとめて1通で送るための集計（widget/progress_report.py）
   progress = progress_report.ProgressAggregator("pcmax", PORT, "PCMAX 6時間の進捗報告")
+  # ハッピーメール版の進捗報告（PCMAX と同じ仕組み・同じ締め時刻で別メールにする）
+  happy_progress = progress_report.ProgressAggregator(
+    "happymail", PORT, "ハッピーメール 6時間の進捗報告",
+    metrics=func.PROGRESS_METRICS_HAPPYMAIL,
+  )
+  happy_report_dict = {}
+  happy_send_flug = False
+  happy_start_time = datetime.now()
 
   while True:
     mail_info = func.pick_mail_info([user_mail_info, *spare_mail_infos])
@@ -692,7 +720,7 @@ def main_syori():
           #     driver.get("https://linkleweb.jp/pcm/index.php")
           #   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           #   time.sleep(1.5)
-          if now.hour in (10, 14, 18, 22):
+          if now.hour in REPORT_HOURS:
             if send_flug:
               try:
                 # 自分の分を共有フォルダに出し、全ポート分が揃ったら1通にまとめて送る
@@ -713,10 +741,29 @@ def main_syori():
 
     # --- ハッピーメール巡回（PCMAXのタブ巡回が終わってから）---
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
+
+    # --- ハッピーメールの進捗報告 ---
+    # ハッピーメールのタブが1つも無いポートは報告に加わらない（他ポートを待たせない）
+    if happy_report_dict:
+      happy_now = datetime.now()
+      happy_progress.heartbeat(happy_now, armed=happy_send_flug)
+      if happy_now.hour in REPORT_HOURS:
+        if happy_send_flug:
+          try:
+            happy_progress.close_period(happy_report_dict, happy_start_time, happy_now, mail_info)
+            happy_send_flug = False
+            happy_report_dict = reset_metrics_keep_check_date(happy_report_dict, HAPPY_METRIC_KEYS)
+            happy_start_time = datetime.now()
+          except Exception as e:
+            print(f"❌ ハッピーメール 6時間の進捗報告 でエラー: {type(e).__name__}: {e}")
+            traceback.print_exc()
+      else:
+        happy_send_flug = True
+    happy_progress.flush(mail_info)
 
     # 1ループの長さを毎回 590〜610 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
     loop_target_sec = random.uniform(590, 610)
@@ -731,6 +778,7 @@ def main_syori():
         print(f"待機中~~ {elapsed_time} ")
         # 待機中も1分おきに、揃った進捗報告がないか確認する
         progress.flush(mail_info)
+        happy_progress.flush(mail_info)
       wait_cnt += 1
     print("🎉🎉🎉<<<<<<<<<<<<<ループ終了>>>>>>>>>>>>>>>>>>>>>🎉🎉🎉")
     elapsed_time = time.time() - start_loop_time  # 経過時間を計算する   

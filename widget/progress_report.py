@@ -37,7 +37,6 @@ STALE_CLAIM = timedelta(minutes=15)
 # これより古い締めフォルダは削除する
 KEEP_SLOTS = timedelta(days=3)
 
-METRIC_KEYS = ["fst", "rf", "check_first", "check_second", "gmail_condition", "check_more"]
 _TS_FMT = "%Y-%m-%d %H:%M:%S"
 _SLOT_FMT = "%Y%m%d_%H"
 _LOG = "[進捗報告]"
@@ -104,14 +103,17 @@ def _read_json(path):
 
 
 class ProgressAggregator:
-  def __init__(self, kind, port, title, base_dir=None):
+  def __init__(self, kind, port, title, base_dir=None, metrics=None):
     """
-    kind : 共有フォルダの区分（例: "pcmax"）。同じ kind のプロセス同士でまとめる
-    port : このプロセスのデバッグポート（None なら "noport"）
-    title: メール件名の先頭（例: "PCMAX 6時間の進捗報告"）
+    kind   : 共有フォルダの区分（例: "pcmax"）。同じ kind のプロセス同士でまとめる
+    port   : このプロセスのデバッグポート（None なら "noport"）
+    title  : メール件名の先頭（例: "PCMAX 6時間の進捗報告"）
+    metrics: 本文に載せる項目（func.PROGRESS_METRICS_*）。省略時は PCMAX の項目
     """
     self.port = str(port) if port is not None else "noport"
     self.title = title
+    self.metrics = metrics or func.PROGRESS_METRICS_PCMAX
+    self.metric_keys = func.progress_metric_keys(self.metrics)
     root = Path(base_dir) if base_dir else Path(__file__).resolve().parent.parent / "logs" / "progress_report"
     self.base = root / kind
     self.hb_dir = self.base / "heartbeats"
@@ -312,19 +314,23 @@ class ProgressAggregator:
   def _build_mail(self, subs, missing, now):
     merged = {}
     starts = []
-    for sub in subs.values():
+    for port in sorted(subs, key=_port_sort_key):
+      sub = subs[port]
       st = _parse_ts(sub.get("start_time"))
       if st:
         starts.append(st)
       for name, v in (sub.get("report") or {}).items():
-        m = merged.setdefault(name, dict({k: 0 for k in METRIC_KEYS}, check_date=None))
-        for k in METRIC_KEYS:
+        m = merged.setdefault(name, dict({k: 0 for k in self.metric_keys}, check_date=None, ports=[]))
+        for k in self.metric_keys:
           m[k] += _to_int(v.get(k))
         cd = v.get("check_date")
         if cd and (m["check_date"] is None or str(cd) > str(m["check_date"])):
           m["check_date"] = cd
+        # どのポートで動いているキャラかを本文でキャラ名の右に出す
+        # （ポートを移したキャラは、その締めでは両方のポートが並ぶ）
+        m["ports"].append(port)
     lines = [
-      func.format_progress_mail(merged, now),
+      func.format_progress_mail(merged, now, self.metrics),
       f"📡 集計ポート: {', '.join(sorted(subs, key=_port_sort_key))}",
     ]
     if missing:
@@ -335,7 +341,11 @@ class ProgressAggregator:
 
   def _send_single(self, sub, now, mail_info, label):
     start = _parse_ts(sub.get("start_time")) or now
-    body = func.format_progress_mail(sub.get("report") or {}, now)
+    report = {
+      name: dict(v, ports=[self.port]) if isinstance(v, dict) else v
+      for name, v in (sub.get("report") or {}).items()
+    }
+    body = func.format_progress_mail(report, now, self.metrics)
     body += f"\n📡 集計ポート: {self.port}"
     return func.send_mail(body, mail_info, f"{self.title}{label}  開始時間：{_ts(start)}")
 
