@@ -62,7 +62,7 @@ MEDIA_SEND_WAIT_SEC = 40
 # 金銭を伴う出会いを示唆するメッセージに返信すると、サイト側の監視に
 # 引っかかって即 BAN される（2026-10-18 に「おいくらになりますか」へ
 # 自動返信した直後に「この登録は利用できません」になった実績あり）。
-# これらを含む受信メッセージには返信せず、相手を無視登録する。
+# これらを含む受信メッセージには返信せず、既読にするだけで次へ進む。
 # 含まれていたら無条件で NG にする語（単体で十分に危険）
 MESSAGE_NG_WORDS = [
   # 価格交渉・金銭の示唆
@@ -82,7 +82,7 @@ MESSAGE_NG_WORDS = [
 # 金額表現（数字＋単位）。これ単体で NG。
 MESSAGE_NG_AMOUNT_RE = r"[0-9０-９]\s*(?:万|千|円|k(?![a-z])|ｋ)"
 # 単体では誤検知しやすいので、金額表現か他の危険語と同時に出たときだけ NG にする語
-# 例: 「応援してます」「即レス」「円満」を無視登録しないため
+# 例: 「応援してます」「即レス」「円満」に返信しなくなるのを避けるため
 MESSAGE_NG_WEAK_WORDS = ["円", "即", "援", "ホテル", "会えます", "相場", "有料"]
 
 
@@ -90,7 +90,7 @@ def contains_ng_word(text):
   """受信メッセージが返信してはいけない内容かを判定する。
 
   金銭を伴う出会いの打診に返信すると即 BAN されるため、
-  疑わしいものは返信せず無視登録に回す。
+  疑わしいものには返信しない（既読にするだけ）。
   返り値: 検出した NG ワード（無ければ None）
   """
   if not text:
@@ -724,7 +724,7 @@ def start_the_drivers_login(mail_info, happymail_list, headless, base_path, tab)
   
 def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_message, fst_message, post_return_message, second_message, conditions_message, confirmation_mail, mail_img, gmail_address, gmail_password, return_check_cnt, android,  chara_prompt, post_title="", stats=None):
     """stats に dict を渡すと、進捗報告用に件数を足し込む
-    （check_first / check_second / gmail_condition / check_more / ng_ignore と、
+    （check_first / check_second / gmail_condition / check_more / ng_skip と、
     最後に処理したメールの到着時刻 check_date）。"""
     def _count(key):
       if stats is not None:
@@ -843,11 +843,13 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             )
             # --- NGワード判定 -------------------------------------------
             # 金銭交渉など規約違反を示唆するメッセージに返信すると即 BAN されるため、
-            # 返信せずに相手を無視登録して次のメールへ進む。
+            # 返信せずに次のメールへ進む（詳細ページを開いた時点で既読になる）。
+            # 2026-11-23 まで相手を無視登録していたが、本人の指示で既読だけにした。
+            # 受信メッセージは全件まとめて判定するので、相手がまた送ってきても
+            # 自動返信はされず、同じく既読と通知だけになる。
             #
             # ただし2通目以降のやり取り（こちらから返信せず通知メールを送るだけの
-            # 段階）は判定しない。その先は人が中身を見て判断するので、
-            # 自動で無視登録してやり取りを打ち切ってしまう方が困る。
+            # 段階）は判定しない。その先は人が中身を見て判断する。
             # AI返信(chat_ai_flug)はこちらが文章を送るため、通数に関わらず判定する。
             skip_ng_check = (not chat_ai_flug) and send_me_length >= 2
             if skip_ng_check:
@@ -856,12 +858,11 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             else:
               ng = contains_ng_word(all_received_text)
             if ng:
-              print(f"🚫受信メッセージにNGワード『{ng}』を検出 → 返信せず無視登録します")
-              regist_ignore_user(driver, wait, user_name)
-              _count("ng_ignore")
+              print(f"🚫受信メッセージにNGワード『{ng}』を検出 → 返信せず既読のみ")
+              _count("ng_skip")
               return_list.append(
                 f"{name}happymail,{login_id}:{password}\n{user_name}\n"
-                f"【NGワード「{ng}」のため返信せず無視登録】\n{received_message}")
+                f"【NGワード「{ng}」のため返信せず既読のみ】\n{received_message}")
               driver.get("https://happymail.co.jp/sp/app/html/message_list.php")
               wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
               time.sleep(2)
