@@ -23,6 +23,34 @@ POST_SLOTS = [(6, 30), (9, 0), (17, 0), (20, 0)]
 REPORT_HOURS = (10, 14, 18, 22)
 HAPPY_METRIC_KEYS = func.progress_metric_keys(func.PROGRESS_METRICS_HAPPYMAIL)
 
+# ページ読み込みの上限秒数。
+# Selenium と chromedriver の間の通信は 120 秒で打ち切られ、そうなると
+# ReadTimeoutError がループの外まで抜けてドライバー全体が止まる
+# （2026-11-26 に PCMAX のトップへの移動で発生）。読み込み上限を未設定だと
+# chromedriver は 300 秒待つので、120 秒より短くして chromedriver 側で
+# 打ち切らせる（セッションは生きたまま TimeoutException になる）。
+PAGE_LOAD_TIMEOUT = 100
+
+
+def goto(driver, wait, url):
+  """url へ移動して読み込み完了を待つ。
+
+  失敗しても例外は投げず、読み込みを止めて False を返す
+  （プロキシが絞られて遅いときなど。そのタブは次のループで再試行する）。
+  """
+  try:
+    driver.get(url)
+    wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+    return True
+  except Exception as e:
+    msg = (str(e).strip().splitlines() or [""])[0]
+    print(f"⚠️ {url} の読み込みに失敗（次のループで再試行）: {type(e).__name__}: {msg}")
+    try:
+      driver.execute_script("window.stop();")
+    except Exception:
+      pass
+    return False
+
 # --- ハッピーメール巡回の設定 ---
 HAPPY_TOP_URL = "https://happymail.co.jp/sp/app/html/mbmenu.php"
 HAPPY_RETURN_CHECK_CNT = 10      # 新着メール確認のループ上限
@@ -326,6 +354,7 @@ def main_syori():
   except Exception as e:
     print(f"[cdc_パッチ] スキップ（{type(e).__name__}: {e}）")
   driver = make_driver(options, port=PORT)
+  driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
   # --- 接続後 stealth: 自動化痕跡を JS で上書き（新規ドキュメント読込前に注入）---
   # UA に自動追従: iPhone UA のときだけ platform/touch/vendor を iPhone 相当にし、
   # それ以外(Windows等)では OS 由来の値をそのまま保つ（UAとの矛盾を作らない）。
@@ -437,31 +466,42 @@ def main_syori():
     mail_info = func.pick_mail_info([user_mail_info, *spare_mail_infos])
     start_loop_time = time.time()
     now = datetime.now()
-    handles = driver.window_handles
+    try:
+      handles = driver.window_handles
+    except Exception as e:
+      # Chrome が一時的に応答しないときは、この回の PCMAX 巡回を飛ばして待機に回る
+      print(f"⚠️ タブ一覧を取得できません（この回の PCMAX 巡回は飛ばします）: {type(e).__name__}: {e}")
+      handles = []
     print(f"タブ数:{len(handles)}")
     print("<<<<<<<ループスタート🏃‍♀️🏃‍♀️🏃‍♀️🏃‍♀️🏃‍♀️>>>>>>>>>>>>>>>>>>>>>>>>>")
     for idx, handle in enumerate(handles):
       # タブが途中で閉じられて handle が無効になっていたらスキップ
       try:
         driver.switch_to.window(handle)
+        tab_url = driver.current_url
       except Exception as e_switch:
         print(f"⚠️ タブ {idx+1}/{len(handles)} に切り替えできません（閉じられた可能性）: {type(e_switch).__name__}: {e_switch}")
         continue
-      if "pcmax" not in driver.current_url and "linkleweb" not in driver.current_url:
+      if "pcmax" not in tab_url and "linkleweb" not in tab_url:
         continue
-      login_flug = pcmax_2.catch_warning_pop("", driver)
-      if login_flug and "制限" in login_flug:
-        print("制限がかかっているため、スキップを行います")
+      # ここで例外が出るとループの外まで抜けてドライバー全体が止まるので、
+      # このタブだけ飛ばして次へ進む
+      try:
+        login_flug = pcmax_2.catch_warning_pop("", driver)
+        if login_flug and "制限" in login_flug:
+          print("制限がかかっているため、スキップを行います")
+          continue
+        if not "/pcm/index.php" in driver.current_url:
+          if "linkleweb" in driver.current_url:
+            top_url = "https://linkleweb.jp/mobile/index.php"
+          else:
+            top_url = "https://pcmax.jp/mobile/index.php"
+          if not goto(driver, wait, top_url):
+            continue
+          time.sleep(1.5)
+      except Exception as e:
+        print(f"⚠️ タブ {idx+1}/{len(handles)} の準備でエラー（このタブは飛ばします）: {type(e).__name__}: {e}")
         continue
-      if not "/pcm/index.php" in driver.current_url:
-        if "linkleweb" in driver.current_url:
-          driver.get("https://linkleweb.jp/mobile/index.php")
-        elif "pcmax" in driver.current_url:
-          driver.get("https://pcmax.jp/mobile/index.php")
-        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-        time.sleep(1.5)  
-        # print("PCMAXのTOPに移動しました")
-        # print(driver.current_url)
       try:
         pcmax_2.catch_warning_pop("", driver)
         name_on_pcmax = driver.find_elements(By.CLASS_NAME, 'mydata_name')   
@@ -534,12 +574,16 @@ def main_syori():
         print(f"~~~~~~~~~~~{idx+1}キャラ目:{name_on_pcmax}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")  
       except Exception as e:
         print(f"~~~~~❌ ログインの操作でエラー: {e}")
-        traceback.print_exc()  
-        if "pcmax" in driver.current_url:
-          driver.get("https://pcmax.jp/pcm/index.php")
-        elif "linkleweb" in driver.current_url:
-          driver.get("https://linkleweb.jp/pcm/index.php")
-        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        traceback.print_exc()
+        # 立て直しの移動でも例外を出さない（ここで落ちるとドライバー全体が止まる）
+        try:
+          cur_url = driver.current_url
+        except Exception:
+          cur_url = ""
+        if "pcmax" in cur_url:
+          goto(driver, wait, "https://pcmax.jp/pcm/index.php")
+        elif "linkleweb" in cur_url:
+          goto(driver, wait, "https://linkleweb.jp/pcm/index.php")
         time.sleep(1.5)
         continue
       # メイン処理

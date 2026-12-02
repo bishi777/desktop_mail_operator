@@ -156,11 +156,11 @@ PROGRESS_METRICS_PCMAX = [
     [("gmail_condition", "Gmail条件"), ("check_more", "More")],
 ]
 # ハッピーメール: タイプ返し/足跡返し/マッチング返しは happymail.return_footpoint の送信数、
-#   NG無視は受信メッセージのNGワードで返信せず無視登録した数。他は PCMAX と同じ意味
+#   NG既読は受信メッセージのNGワードで返信せず既読だけにした数。他は PCMAX と同じ意味
 PROGRESS_METRICS_HAPPYMAIL = [
     [("type_return", "タイプ返し"), ("foot_return", "足跡返し"), ("matching_return", "マッチング返し")],
     [("check_first", "1stChk"), ("check_second", "2ndChk")],
-    [("gmail_condition", "Gmail条件"), ("check_more", "More"), ("ng_ignore", "NG無視")],
+    [("gmail_condition", "Gmail条件"), ("check_more", "More"), ("ng_skip", "NG既読")],
 ]
 
 
@@ -1212,7 +1212,8 @@ def get_user_data_ken2():
   # すべてのリトライが失敗した場合のエラーメッセージ
   raise Exception("サーバーへの接続に失敗しました。")
 
-def get_user_data():
+def get_user_data(include_ready=False):
+  # include_ready=True で準備中のキャラも取得する（通常の運用スクリプトはアクティブのみ）
   # APIエンドポイントURL
   api_url = "https://meruopetyan.com/api/user-data/"
   # DEBUG
@@ -1243,6 +1244,8 @@ def get_user_data():
       'name': user_name,
       'password': password
   }
+  if include_ready:
+    data['include_ready'] = '1'
 
   while retry_count < max_retries:
     try:

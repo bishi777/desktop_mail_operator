@@ -13,6 +13,7 @@ sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 from widget import func
 import re
 import json
+import unicodedata
 from selenium.common.exceptions import TimeoutException
 import sqlite3
 from datetime import datetime, timedelta
@@ -960,6 +961,46 @@ _ZEN2HAN = str.maketrans(
 )
 
 _EMAIL_RE = re.compile(r'[a-zA-Z0-9_.+\-]+@[a-zA-Z0-9\-]+\.[a-zA-Z0-9\-.]{1,}')
+
+# 日本のアドレスで「.jp」の手前に来る第2レベル（yahoo.co.jp / docomo.ne.jp など）。
+# アドレスがここで終わっているのは「yahoo.co.ｊｐ」の全角部分や「じぇーぴー」、
+# 改行の手前までしか拾えていないため。そのまま送ると別のドメイン宛てになり、
+# Gmail にも弾かれる（2026-11-26 に「topmax-1103@yahoo.co.」で送信失敗）。
+_JP_SECOND_LEVEL = {"co", "ne", "or", "ac", "ad", "go", "ed", "gr", "lg"}
+
+
+def is_complete_email(addr):
+  """送ってよい形のアドレスか（ドメインが途中で切れていないか）を判定する。
+
+  ローカル部（@ の前）は見ない。docomo などの古いアドレスは「..」や「.@」を
+  含むことがあり、そこで弾くと正しいアドレスまで送れなくなるため。
+  """
+  if not addr or addr.count("@") != 1:
+    return False
+  local, domain = addr.split("@")
+  labels = domain.split(".")
+  if not local or len(labels) < 2 or any(not lb for lb in labels):
+    return False
+  tld = labels[-1].lower()
+  if not re.fullmatch(r"[a-z]{2,}", tld):
+    return False
+  return tld not in _JP_SECOND_LEVEL
+
+
+def split_email_candidates(candidates):
+  """抜き出した候補を (送ってよいアドレス, 途中で切れているもの) に分ける。
+
+  文末の「。」代わりの「.」は落としてから判定する（abc@gmail.com. → abc@gmail.com）。
+  """
+  valid, incomplete = [], []
+  for c in candidates:
+    e = c.rstrip(".-")
+    if is_complete_email(e):
+      if e not in valid:
+        valid.append(e)
+    elif c not in incomplete:
+      incomplete.append(c)
+  return valid, incomplete
 # 「@」の前後が改行・空白で分断されているケースを繋ぐ用
 _EMAIL_LOOSE_RE = re.compile(
   r'([a-zA-Z0-9_.+\-]+)\s*@\s*([a-zA-Z0-9\-]+(?:\s*\.\s*[a-zA-Z0-9\-]+)+)')
@@ -995,6 +1036,10 @@ def extract_emails_rule_based(text):
   for e in found:
     e = e.strip('.-_+')         # 前後に残った区切り記号を落とす
     if len(e) > 254 or "@" not in e:
+      continue
+    # 途中で切れた候補（yahoo.co など）は先に捨てる。残すと下の絞り込みで
+    # 正しい yahoo.co.jp の方が「yahoo.co の続き」とみなされて消える。
+    if not is_complete_email(e):
       continue
     if e not in out:
       out.append(e)
@@ -1130,12 +1175,14 @@ def check_mail(name, driver, login_id, login_pass, gmail_address, gmail_password
           all_received_text += txt + "\n"
           last_message_text = txt
       received_mail = last_message_text  # 後方互換 (キーワードチェックは最新メッセージのみ)
-      normalized_text = all_received_text.replace("＠", "@").replace("あっとまーく", "@").replace("アットマーク", "@")
-      email_list = re.findall(email_pattern, normalized_text)
-      # 重複除去（順序維持）
-      if email_list:
-        email_list = list(dict.fromkeys(email_list))
+      # 全角の英数字・記号を半角にしてから拾う（「yahoo.co.ｊｐ」が「yahoo.co.」で切れないように）
+      normalized_text = unicodedata.normalize("NFKC", all_received_text)
+      normalized_text = normalized_text.replace("あっとまーく", "@").replace("アットマーク", "@")
+      # 途中で切れたアドレス（yahoo.co. など）は送らない。重複も除く（順序維持）
+      email_list, incomplete_emails = split_email_candidates(re.findall(email_pattern, normalized_text))
       # regex で取れなかった場合はルールベースで再挑戦（結合済みの全文に対して）
+      # 途中で切れた候補しか無かった場合も、改行で分かれた「co.\njp」や
+      # 「じぇーぴー」をここで繋げられることがある
       # 「じーめーる あっとまーく …」のような日本語難読化を機械的に戻す。
       # 以前は Claude API に投げていたが、変換が全て機械的な置換で済むため
       # API 不要にした（クレジット切れで抽出できなくなる問題も解消）。
@@ -1144,6 +1191,8 @@ def check_mail(name, driver, login_id, login_pass, gmail_address, gmail_password
         if rule_emails:
           print(f"  [{name}] regex miss → ルールベースでメアド抽出成功: {rule_emails}")
           email_list = rule_emails
+      if email_list:
+        incomplete_emails = []
       # 過去に icloud 返信フォールバック (「ブロックされちゃって」) を送信済みか（再送防止）
       already_sent_icloud_response = any(
         "ブロックされちゃって" in (m.text or "")
@@ -1166,7 +1215,25 @@ def check_mail(name, driver, login_id, login_pass, gmail_address, gmail_password
       # if True:
       time.sleep(1)
       catch_warning_pop(name, driver)
-      if email_list:
+      if incomplete_emails:
+        # アドレスが途中までしか読めなかった。送らずに人に知らせる。
+        # 2通目の送信・確認メッセージ・見ちゃいや登録もしない
+        # （確認メッセージは「送りました」と伝える文なので、送っていないのに出すと嘘になる。
+        #   見ちゃいやにすると人が対応するときに相手を探しにくい）。
+        print(f"{name} {user_name} メアドが途中で切れているため送信しません: {incomplete_emails}")
+        if mail_info:
+          try:
+            func.send_mail(
+              f"{name}pcmax,{login_id}:{login_pass}\n{user_name}\n"
+              f"【メールアドレスが途中までしか読み取れないため、アドレス内1stメールは送っていません】\n"
+              f"読み取れた部分: {', '.join(incomplete_emails)}\n\n"
+              f"相手のメッセージ:\n{received_mail}",
+              mail_info,
+              f"PCMAX メアド不完全 {name}",
+            )
+          except Exception as e:
+            print(f"{name} メアド不完全の通知メール送信に失敗: {type(e).__name__}: {e}")
+      elif email_list:
         # 見ちゃいや
         if "linkleweb" in driver.current_url:
           add_btns = driver.find_elements(By.CLASS_NAME, "add_btn")
