@@ -211,6 +211,21 @@ REM Chrome honors only the LAST --disable-features, so add any other feature
 REM to this same comma-separated list instead of a second flag.
 set "BG_OPTS=--disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling --disable-features=CalculateNativeWinOcclusion"
 
+REM --- Window size for the HappyMail PC site (PC UA only) ----------------
+REM  With a PC UA the code uses HappyMail's PC pages (/app/html/). They are a
+REM  fixed 1100px-wide layout (left menu 214 + body 640 + right menu 210 +
+REM  gaps). Measured 2026-12-05: every page fits in a 1100px viewport and
+REM  overflows at 1090px. When narrower, the send button and the right menu
+REM  (no-watch / ignore / type) end up off-screen.
+REM  The window also needs room for the vertical scrollbar (17px on Windows)
+REM  and the window frame (about 16px): 1100 + 17 + 16 = 1133, so WIN_W adds
+REM  a small margin. debug_drivers_ph_ch_fm.py measures the real viewport and
+REM  widens the window if it is still short, so this only needs to be close.
+REM  --window-size overrides the size Chrome saved for this profile.
+REM  Not applied with an iPhone UA (the code uses the smartphone pages then).
+set "WIN_W=1140"
+set "WIN_H=900"
+
 REM Label for the log line (goto instead of if() to dodge paren issues)
 set "PROXY_LABEL=%PROXY_KEY%"
 if "%PROXY_KEY%"=="" set "PROXY_LABEL=noproxy"
@@ -234,10 +249,11 @@ start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" ^
 goto end
 
 :launch_no_ua
-echo Launching debug Chrome port %PORT% UA default-Windows proxy !PROXY_LABEL!
+echo Launching debug Chrome port %PORT% UA default-Windows proxy !PROXY_LABEL! window %WIN_W%x%WIN_H%
 start "" "C:\Program Files\Google\Chrome\Application\chrome.exe" ^
   --remote-debugging-port=%PORT% ^
   --user-data-dir="%PROFILE_DIR%" ^
+  --window-size=%WIN_W%,%WIN_H% ^
   !PROXY_OPTS! ^
   !BG_OPTS! ^
   --disable-popup-blocking ^
