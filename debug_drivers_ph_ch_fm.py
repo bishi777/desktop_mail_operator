@@ -52,7 +52,8 @@ def goto(driver, wait, url):
     return False
 
 # --- ハッピーメール巡回の設定 ---
-HAPPY_TOP_URL = "https://happymail.co.jp/sp/app/html/mbmenu.php"
+# トップの URL は UA に合わせて happymail.hm_url(driver, "mbmenu.php") で作る。
+# PC の UA なら PC 版 (/app/html/)、iPhone 等の UA ならスマホ版 (/sp/app/html/)。
 HAPPY_RETURN_CHECK_CNT = 10      # 新着メール確認のループ上限
 HAPPY_MATCHING_CNT = 2           # マッチング返しのチェック件数
 HAPPY_REPLY_TOTAL_LIMIT = 2      # タイプ返し＋足跡返しの1ループ合計上限
@@ -188,10 +189,15 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     if "happymail.co.jp" not in driver.current_url:
       continue
     try:
-      if "mbmenu.php" not in driver.current_url:
-        driver.get(HAPPY_TOP_URL)
+      top_url = happymail.hm_url(driver, "mbmenu.php")
+      # SP 版のトップ（/sp/app/html/mbmenu.php）に居る場合も PC 版へ移すので完全一致で見る
+      if driver.current_url.split("?", 1)[0] != top_url:
+        driver.get(top_url)
         wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
         happymail.human_sleep(1.0, 2.5)
+      # PC 版は幅 1100px 固定。ウィンドウが狭いと送信ボタンや右メニューが
+      # 画面外にはみ出すので、足りなければウィンドウを広げる（足りていれば何もしない）
+      happymail.ensure_min_window_width(driver)
       ban_flug = happymail.catch_warning_screen(driver)
       if ban_flug:
         print(f"[happy] 警告画面を検知したためスキップ: {ban_flug}")

@@ -109,6 +109,193 @@ def contains_ng_word(text):
   return None
 
 
+# --- PC 版 / スマホ版の切り替え -------------------------------------------
+# ハッピーメールには PC 版 (/app/html/) とスマホ版 (/sp/app/html/) があり、
+# ファイル名とログイン(Cookie はサイト全体で共通)は同じ。
+# UA がスマホのときだけスマホ版を使い、それ以外（Windows / Mac の Chrome）は
+# PC 版を使う。PC の UA でスマホ版を開き続けるのは不自然なため、
+# 2026-12-05 に PC 版へ移行した。違う部品は各関数の is_pc_mode() 分岐で吸収している。
+HM_ORIGIN = "https://happymail.co.jp"
+_MOBILE_UA_RE = re.compile(r"iPhone|iPad|iPod|Android", re.I)
+_pc_mode_cache = {}
+
+# PC 版のページは幅 1100px 固定（左メニュー214 + 本文640 + 右メニュー210 + 余白）。
+# 表示幅（スクロールバーを除く）がこれより狭いと横スクロールが出て、
+# 送信ボタンや右メニュー（見ちゃいや・無視登録・タイプ）が画面の外にはみ出す。
+# 2026-12-05 に実測: 主要7画面すべて 1100px で収まり、1090px ではみ出した。
+PC_MIN_CONTENT_WIDTH = 1100
+# 縦スクロールバーの幅が測れないとき（短いページ）に見込む幅。Windows の Chrome は 17px。
+_DEFAULT_SCROLLBAR_WIDTH = 17
+
+# PC 版の左メニューの項目名。SP 版の下部メニューと名前が違うものだけ書く。
+_PC_NAV_ALIASES = {"プロフ検索": "プロフ一覧検索"}
+
+
+def is_pc_mode(driver):
+  """PC 版 (/app/html/) で操作するなら True、スマホ版 (/sp/app/html/) なら False。
+
+  UA で決める（--user-agent はブラウザ全体に効くので、セッションごとに覚えておく）。
+  """
+  sid = getattr(driver, "session_id", None)
+  if sid in _pc_mode_cache:
+    return _pc_mode_cache[sid]
+  try:
+    ua = driver.execute_script("return navigator.userAgent;") or ""
+  except Exception:
+    return True  # 判定できないときは PC 版として扱う（次回もう一度調べる）
+  pc = not _MOBILE_UA_RE.search(ua)
+  _pc_mode_cache[sid] = pc
+  return pc
+
+
+def hm_url(driver, page):
+  """ページ名（例: "mbmenu.php"）を、今の UA に合う版の URL にする。"""
+  prefix = "/app/html/" if is_pc_mode(driver) else "/sp/app/html/"
+  return HM_ORIGIN + prefix + page.lstrip("/")
+
+
+def ensure_min_window_width(driver, min_width=PC_MIN_CONTENT_WIDTH):
+  """PC 版が横スクロールなしで収まるよう、ウィンドウの幅を足りない分だけ広げる。
+
+  bat の --window-size は OS の枠やスクロールバーの幅を見込んだ概算なので、
+  実際の表示幅を測って確かめる。スマホ版のときは何もしない。
+  戻り値: 幅が足りていれば True（広げて足りた場合も True）
+  """
+  if not is_pc_mode(driver):
+    return True
+  for _ in range(3):
+    try:
+      inner, client, scroll_h, inner_h = driver.execute_script(
+        "const de=document.documentElement;"
+        "return [innerWidth, de.clientWidth, de.scrollHeight, innerHeight];")
+      # 縦スクロールバーの分も見込む（短いページでは今は出ていなくても、長いページで出る）
+      sbw = inner - client
+      if sbw <= 0 and scroll_h <= inner_h:
+        sbw = _DEFAULT_SCROLLBAR_WIDTH
+      need = min_width + max(0, sbw)
+      if inner >= need:
+        return True
+      win = driver.execute_cdp_cmd("Browser.getWindowForTarget", {})
+      state = (win.get("bounds") or {}).get("windowState", "normal")
+      if state != "normal":
+        print(f"[happy] 表示幅が{inner}px（必要{need}px）ですが、ウィンドウが{state}のため幅を変えられません")
+        return False
+      new_w = win["bounds"]["width"] + (need - inner)
+      print(f"[happy] 表示幅が{inner}px で PC 版（{min_width}px）が収まらないため、ウィンドウ幅を {new_w}px に広げます")
+      driver.execute_cdp_cmd("Browser.setWindowBounds", {
+        "windowId": win["windowId"], "bounds": {"width": new_w}})
+      # ページの innerWidth に反映されるまで1秒以上かかることがある（Mac で実測）。
+      # 反映前に測り直すと、さらに広げて行き過ぎるので変わるまで待つ。
+      for _ in range(10):
+        time.sleep(0.5)
+        if (driver.execute_script("return innerWidth;") or 0) != inner:
+          break
+    except Exception as e:
+      print(f"[happy] ウィンドウ幅の確認に失敗: {type(e).__name__}: {e}")
+      return False
+  return False
+
+
+def _pc_menu_click_target(a):
+  """PC 版の左メニューのリンクで、実際にクリックする要素を返す。
+
+  左メニューは <a> の中に <li> が入った作りで、<a> 自体は大きさ 0×0 になる
+  （2026-12-05 に実測）。<a> の中心を押すと外側の <ul> に当たって空振りするので、
+  中の文字部分(.ds_top_menu_list_item)を押す（クリックは <a> まで伝わって移動する）。
+  """
+  items = a.find_elements(By.CLASS_NAME, value="ds_top_menu_list_item")
+  return items[0] if items else a
+
+
+def go_home(driver, wait):
+  """トップ（マイメニュー）へ戻る。SP はロゴ、PC は左メニューの「ホーム」を押す。"""
+  try:
+    if is_pc_mode(driver):
+      links = [_pc_menu_click_target(a)
+               for a in driver.find_elements(By.CSS_SELECTOR, ".pc_left_bar .ds_top_menu_list a")
+               if (a.text or "").strip().startswith("ホーム")]
+    else:
+      logo = driver.find_elements(By.CLASS_NAME, value="ds_logo")
+      links = logo[0].find_elements(By.TAG_NAME, value="a") if logo else []
+    if links:
+      human_click(driver, links[0])
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      if "mbmenu.php" in driver.current_url:
+        return True
+  except Exception as e:
+    print(f"トップへ戻るクリックに失敗（直接移動します）: {type(e).__name__}: {e}")
+  driver.get(hm_url(driver, "mbmenu.php"))
+  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  return True
+
+
+def _pc_right_link(driver, href_part):
+  """PC 版の右メニューから、href に href_part を含む表示中のリンクを返す。無ければ None。"""
+  for a in driver.find_elements(By.CSS_SELECTOR, f".pc_right_bar a[href*='{href_part}']"):
+    try:
+      if a.is_displayed():
+        return a
+    except StaleElementReferenceException:
+      continue
+  return None
+
+
+def register_mityaiya(driver, wait, name=""):
+  """メッセージ詳細ページで、表示中の相手を「見ちゃいや」に登録する。登録できたら True。
+
+  SP: 入力欄の ＋ → メニューの「見ちゃいや」 → 登録画面の「登録」
+  PC: 右メニューの「見ちゃいや」 → 登録画面の「登録」
+      （PC 版には ＋ ボタンが無く、メニューは右側に最初から出ている）
+  登録画面の「登録」ボタン(input__form__action__button__send)は両方共通。
+  """
+  try:
+    if is_pc_mode(driver):
+      link = _pc_right_link(driver, "no_watch_register.php")
+      if link is None:
+        print(f"  [{name}] 見ちゃいや: 右メニューにリンクがありません")
+        return False
+      print(f"  [{name}] みちゃいや登録")
+      human_click(driver, link)
+    else:
+      plus_icon_parent = driver.find_elements(By.CLASS_NAME, value="message__form__action")
+      if not plus_icon_parent:
+        return False
+      plus_icon = plus_icon_parent[0].find_elements(By.CLASS_NAME, value="icon-message_plus")
+      if not plus_icon:
+        return False
+      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", plus_icon[0])
+      human_click(driver, plus_icon[0])
+      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+      time.sleep(2)
+      mityaiya = None
+      for c_m in driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_text"):
+        txt = (driver.execute_script("return arguments[0].textContent;", c_m) or c_m.text or "").strip()
+        if txt == "見ちゃいや":
+          mityaiya = c_m
+          break
+      if not mityaiya:
+        return False
+      print(f"  [{name}] みちゃいや登録")
+      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", mityaiya)
+      human_click(driver, mityaiya)
+    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+    time.sleep(2)
+    mityaiya_send = [b for b in driver.find_elements(By.CLASS_NAME, value="input__form__action__button__send")
+                     if b.is_displayed()]
+    if not mityaiya_send:
+      print(f"  [{name}] 見ちゃいや: 登録ボタンが見つかりません")
+      return False
+    human_click(driver, mityaiya_send[0])
+    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+    time.sleep(1)
+    print(f"  [{name}] みちゃいや送信完了")
+    return True
+  except Exception as e:
+    print(f"  [{name}] みちゃいやエラー: {e}")
+    print(traceback.format_exc())
+    return False
+
+
 def regist_ignore_user(driver, wait, user_name=""):
   """メッセージのやりとり画面で、表示中の相手を「無視」に登録する。
 
@@ -118,8 +305,33 @@ def regist_ignore_user(driver, wait, user_name=""):
       → 確認画面が出れば確定する
   メッセージ詳細ページには btn-other が無いので、
   プロフィール画面用の導線は使えない。
+  PC 版は ＋ ボタンが無く、右メニューの「無視登録」(deny_register.php) から
+  登録画面へ進み「登録」(input__form__action__button__pink) を押す。
+  右メニューはプロフィール画面にもあるので、PC 版ならプロフィール画面でも使える。
   戻り値: 登録できたら True
   """
+  if is_pc_mode(driver):
+    try:
+      link = _pc_right_link(driver, "deny_register.php")
+      if link is None:
+        print(f"無視登録: 右メニューにリンクがありません {user_name}")
+        return False
+      human_click(driver, link)
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      time.sleep(random.uniform(1.0, 2.0))
+      btns = [b for b in driver.find_elements(By.CLASS_NAME, value="input__form__action__button__pink")
+              if b.is_displayed()]
+      if not btns:
+        print(f"無視登録: 登録ボタンが見つかりません {user_name}")
+        return False
+      human_click(driver, btns[0])
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      time.sleep(random.uniform(1.0, 2.0))
+      print(f"🚫無視登録しました {user_name}")
+      return True
+    except Exception as e:
+      print(f"無視登録に失敗 {user_name}: {type(e).__name__}: {e}")
+      return False
   try:
     def _find_ignore_item():
       for el in driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_item"):
@@ -483,8 +695,65 @@ def close_open_modal(driver, wait=None):
     return False
 
 
+def _nav_item_click_pc(nav_name, driver, wait):
+  """PC 版の左メニュー(.pc_left_bar)で nav_name の項目へ移動する。
+
+  戻り値は nav_item_click と同じ（True / False / "新着メールなし"）。
+  新着メッセージは「メッセージ」項目の赤丸(.ds_top_menu_red_circle)で判定する。
+  赤丸はサーバーが最初から HTML に入れている（2026-12-05 に生 HTML で確認）。
+  """
+  label = _PC_NAV_ALIASES.get(nav_name, nav_name)
+
+  def _find():
+    for a in driver.find_elements(By.CSS_SELECTOR, ".pc_left_bar .ds_top_menu_list a"):
+      try:
+        item = a.find_elements(By.CLASS_NAME, value="ds_top_menu_list_item")
+        text = ((item[0].text if item else a.text) or "").strip()
+      except StaleElementReferenceException:
+        continue
+      # 「タイプ N」のように赤丸の文字が後ろに付くので前方一致で照合する
+      if text.startswith(label):
+        return a
+    return None
+
+  link = _find()
+  if link is None:
+    driver.get(hm_url(driver, "mbmenu.php"))
+    wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+    time.sleep(2)
+    link = _find()
+    if link is None:
+      print(f"左メニューの「{label}」が見つかりません")
+      return False
+  if nav_name == "メッセージ":
+    if not link.find_elements(By.CLASS_NAME, value="ds_top_menu_red_circle"):
+      return "新着メールなし"
+  target_href = link.get_attribute("href") or ""
+  target_path = target_href.split("://", 1)[-1].split("?", 1)[0]
+  arrived = lambda: target_path and target_path.split("/", 1)[-1] in driver.current_url
+  human_click(driver, _pc_menu_click_target(link))
+  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  time.sleep(2)
+  if not arrived():
+    # クリックが空振りすることがあるので1回だけ押し直し、だめなら直接移動する
+    print(f"{label}へ遷移できていないため再クリックします")
+    link = _find()
+    if link is not None:
+      human_click(driver, _pc_menu_click_target(link))
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      time.sleep(2)
+    if not arrived() and target_href:
+      print(f"{label}へクリックで遷移できないため直接移動します")
+      driver.get(target_href)
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      time.sleep(1.5)
+  return True
+
+
 def nav_item_click(nav_name, driver, wait):
   catch_warning_screen(driver)
+  if is_pc_mode(driver):
+    return _nav_item_click_pc(nav_name, driver, wait)
   nav_list = driver.find_elements(By.ID, value='ds_nav')
   if not len(nav_list):
     driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
@@ -733,8 +1002,10 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
     return_list = []
     new_mail_cnt = 0
     loop_cnt = 0
-    if driver.current_url != "https://happymail.co.jp/sp/app/html/mbmenu.php":
-      driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
+    top_url = hm_url(driver, "mbmenu.php")
+    message_list_url = hm_url(driver, "message_list.php")
+    if driver.current_url != top_url:
+      driver.get(top_url)
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(0.7)
     else:
@@ -863,7 +1134,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               return_list.append(
                 f"{name}happymail,{login_id}:{password}\n{user_name}\n"
                 f"【NGワード「{ng}」のため返信せず既読のみ】\n{received_message}")
-              driver.get("https://happymail.co.jp/sp/app/html/message_list.php")
+              driver.get(message_list_url)
               wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
               time.sleep(2)
               new_mail = driver.find_elements(By.CLASS_NAME, value="ds_message_list_mini")
@@ -886,7 +1157,9 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
                   print(f"  [{name}] icloud_text 入力済み → 送信")
                   send_mail = driver.find_element(By.ID, value="submitButton")
                   human_sleep(0.6, 1.8)
-                  human_click(driver, send_mail)
+                  # 送信ボタンは position:fixed のバーの中にあり、ウィンドウが狭いと
+                  # 画面外にはみ出して human_click が空振りする。横スクロールしてから押す。
+                  scroll_into_view_and_click(driver, send_mail, label=f"[{name}] 送信ボタン")
                   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
                   time.sleep(2)
                   # 送信確認: textContent で SP の .text 空問題に対応
@@ -930,10 +1203,10 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
                     text_area = driver.find_element(By.ID, value="text-message")
                     # CDP で実際の打鍵のように入力する（value 直接代入は Bot 判定されるため）
                     human_type(driver, text_area, confirmation_mail)
-                    # 送信
+                    # 送信（画面外で空振りしないよう横スクロールしてから押す）
                     send_mail = driver.find_element(By.ID, value="submitButton")
                     human_sleep(0.6, 1.8)
-                    human_click(driver, send_mail)
+                    scroll_into_view_and_click(driver, send_mail, label=f"[{name}] 送信ボタン")
                     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
                     time.sleep(1.5) 
                     send_msg_elem = driver.find_elements(By.CLASS_NAME, value="message__block__body__text--female")
@@ -957,40 +1230,11 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
                   except Exception:
                     pass
             
-              # みちゃいや
-              try:
-                plus_icon_parent = driver.find_elements(By.CLASS_NAME, value="message__form__action")
-                if plus_icon_parent:
-                  plus_icon = plus_icon_parent[0].find_elements(By.CLASS_NAME, value="icon-message_plus")
-                  if plus_icon:
-                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", plus_icon[0])
-                    human_click(driver, plus_icon[0])
-                    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                    time.sleep(2)
-                    mityaiya = None
-                    for c_m in driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_text"):
-                      txt = (driver.execute_script("return arguments[0].textContent;", c_m) or c_m.text or "").strip()
-                      if txt == "見ちゃいや":
-                        mityaiya = c_m
-                        break
-                    if mityaiya:
-                      print(f"  [{name}] みちゃいや登録")
-                      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", mityaiya)
-                      human_click(driver, mityaiya)
-                      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                      time.sleep(2)
-                      mityaiya_send = driver.find_elements(By.CLASS_NAME, value="input__form__action__button__send")
-                      if mityaiya_send:
-                        human_click(driver, mityaiya_send[0])
-                        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                        time.sleep(1)
-                        print(f"  [{name}] みちゃいや送信完了")
-              except Exception as e:
-                print(f"  [{name}] みちゃいやエラー: {e}")
-                print(traceback.format_exc())
+              # みちゃいや（SP は ＋ メニュー、PC は右メニューから）
+              register_mityaiya(driver, wait, name)
               _notify_replies_arrived_while_open(
                 driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-              driver.get("https://happymail.co.jp/sp/app/html/message_list.php")
+              driver.get(message_list_url)
               wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
               time.sleep(2)
               new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
@@ -1128,38 +1372,9 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               return_message = f"{name}happymail,{login_id}:{password}\n{user_name}「{receive_text}」"
               return_list.append(return_message)
               _count("check_more")
-              # みちゃいや
-              try:
-                plus_icon_parent = driver.find_elements(By.CLASS_NAME, value="message__form__action")
-                if plus_icon_parent:
-                  plus_icon = plus_icon_parent[0].find_elements(By.CLASS_NAME, value="icon-message_plus")
-                  if plus_icon:
-                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", plus_icon[0])
-                    human_click(driver, plus_icon[0])
-                    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                    time.sleep(2)
-                    mityaiya = None
-                    for c_m in driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_text"):
-                      txt = (driver.execute_script("return arguments[0].textContent;", c_m) or c_m.text or "").strip()
-                      if txt == "見ちゃいや":
-                        mityaiya = c_m
-                        break
-                    if mityaiya:
-                      print(f"  [{name}] みちゃいや登録")
-                      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", mityaiya)
-                      human_click(driver, mityaiya)
-                      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                      time.sleep(2)
-                      mityaiya_send = driver.find_elements(By.CLASS_NAME, value="input__form__action__button__send")
-                      if mityaiya_send:
-                        human_click(driver, mityaiya_send[0])
-                        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-                        time.sleep(1)
-                        print(f"  [{name}] みちゃいや送信完了")
-              except Exception as e:
-                print(f"  [{name}] みちゃいやエラー: {e}")
-                print(traceback.format_exc())
-          else: 
+              # みちゃいや（SP は ＋ メニュー、PC は右メニューから）
+              register_mityaiya(driver, wait, name)
+          else:
             #AIチャット返信
             if chara_prompt:
 
@@ -1244,7 +1459,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           # 未読一覧に出てこなくなるので、一覧に戻る前にここで通知に回す
           _notify_replies_arrived_while_open(
             driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-          driver.get("https://happymail.co.jp/sp/app/html/message_list.php")
+          driver.get(message_list_url)
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(2)
           new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
@@ -1743,6 +1958,13 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
   user_icon = 0
   limit_flug = False
   send_user_list = []
+  # 1件送ったあとに戻る一覧。PC 版は ?tab=2 で「マッチング」タブが開く
+  # （サイトの JS がマッチング後の案内で使っている URL）。tab 無しだと
+  # 「相手から」タブで開くため、マッチングしていない相手の行を読んでしまう。
+  if is_pc_mode(driver):
+    matching_list_url = hm_url(driver, "type_list.php?tab=2")
+  else:
+    matching_list_url = hm_url(driver, "type_list.php")
   # #  タイプをクリック
   # nav_flug = nav_item_click("タイプ", driver, wait)
   # if not nav_flug:
@@ -1781,14 +2003,13 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
       user_icon += 1
       # # メールアイコンが20つ続いたら終了
       if mail_icon_cnt == 18:
-        ds_logo = driver.find_element(By.CLASS_NAME, value="ds_logo")
-        top_link = ds_logo.find_element(By.TAG_NAME, value="a")
-        human_click(driver, top_link)
-        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        # SP はロゴ、PC は左メニューの「ホーム」でトップへ戻る（PC 版にはロゴが無い）
+        go_home(driver, wait)
         time.sleep(0.5)
         # print("マッチングリストで送信履歴のあるユーザーが20回続きました")
         # print(len(matching_users))
-        return return_matching_counted, limit_flug
+        # 呼び出し元は3つの値を受け取るので send_user_list も返す（以前は2つで ValueError）
+        return return_matching_counted, limit_flug, send_user_list
       if 0 <= user_icon < len(matching_users):
         name_field = matching_users[user_icon].find_element(By.CLASS_NAME, value="ds_like_list_name")
       else:
@@ -1798,7 +2019,7 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
         time.sleep(3)
         matching_users = active.find_elements(By.CLASS_NAME, value="type_list_outer")
         if user_icon <= len(matching_users):
-          driver.get("https://happymail.co.jp/sp/app/html/type_list.php")
+          driver.get(matching_list_url)
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(wait_time)
           catch_warning_screen(driver)
@@ -1856,19 +2077,23 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
           print(f'自己紹介文に危険なワードが含まれていました {user_name}')
           send_status = False
           user_icon += 1
-          plus_icon = driver.find_element(By.CLASS_NAME, value="icon-message_plus")
-          human_click(driver, plus_icon)
-          time.sleep(0.6)
-          # 無視登録
-          other_icon = driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_item")[4].find_element(By.TAG_NAME, value="a")
-          human_click(driver, other_icon)
-          time.sleep(0.5)
-          submit = driver.find_element(By.CLASS_NAME, value="input__form__action__button__pink")
-          driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", submit)
-          human_click(driver, submit)
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(0.5)
-        
+          if is_pc_mode(driver):
+            # PC 版は ＋ ボタンが無いので右メニューの「無視登録」から登録する
+            regist_ignore_user(driver, wait, user_name)
+          else:
+            plus_icon = driver.find_element(By.CLASS_NAME, value="icon-message_plus")
+            human_click(driver, plus_icon)
+            time.sleep(0.6)
+            # 無視登録
+            other_icon = driver.find_elements(By.CLASS_NAME, value="ds_message_txt_media_item")[4].find_element(By.TAG_NAME, value="a")
+            human_click(driver, other_icon)
+            time.sleep(0.5)
+            submit = driver.find_element(By.CLASS_NAME, value="input__form__action__button__pink")
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", submit)
+            human_click(driver, submit)
+            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+            time.sleep(0.5)
+
     # メールするをクリック
     if send_status and fst_message:
       fst_message = fst_message.format(name=user_name)
@@ -1879,10 +2104,12 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
       time.sleep(random.uniform(0.3, 0.9))
       text_area.send_keys("\n")
       time.sleep(random.uniform(0.3, 0.8))
-      # 送信（送信前に一呼吸おくのが人間らしい）
+      # 送信（送信前に一呼吸おくのが人間らしい）。
+      # 送信ボタンは画面下に固定されたバーの中にあり、ウィンドウが狭いと
+      # 画面外にはみ出して空振りするので、横スクロールしてから押す。
       send_mail = driver.find_element(By.ID, value="submitButton")
       human_sleep(0.6, 1.8)
-      human_click(driver, send_mail)
+      scroll_into_view_and_click(driver, send_mail, label=f"[{name}] 送信ボタン")
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
       # 画像があれば送信 
@@ -1905,17 +2132,49 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
         print("マッチング上限に達しました")
         limit_flug = True
         return return_matching_counted, limit_flug, send_user_list
-      driver.get("https://happymail.co.jp/sp/app/html/type_list.php")
+      driver.get(matching_list_url)
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
     else:
       user_name_list.append(user_name) 
-      driver.get("https://happymail.co.jp/sp/app/html/type_list.php")
+      driver.get(matching_list_url)
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
     catch_warning_screen(driver)
   user_icon = 0
   return return_matching_counted, limit_flug, send_user_list
+
+def _wait_type_sent_on_list(driver, row, timeout=6.0):
+  """タイプ一覧で「タイプを返す」を押したあと、送れたかを待って判定する（PC 版用）。
+
+  サイトの JS（type_list.min.js）は、送れたら行に content_out を付けて2秒後に消し、
+  マッチングしたときだけ2秒後に案内のモーダルを出す。失敗時は alert のモーダル。
+  戻り値: (True, None)        送れた
+          (True, モーダル文言)  送れてマッチングした（モーダルは閉じる）
+          (False, 文言)        サイトに弾かれた
+          (None, None)         分からない（クリックが効いていない等）
+  """
+  started = time.time()
+  sent = False
+  while time.time() - started < timeout:
+    time.sleep(0.5)
+    modal = _visible_modal_text(driver)
+    if modal:
+      if "マッチング" in modal:
+        close_open_modal(driver)
+        return True, modal
+      return False, modal
+    if not sent:
+      try:
+        cls = row.get_attribute("class") or ""
+        sent = "content_out" in cls or not row.find_elements(By.CLASS_NAME, value="type_button")
+      except StaleElementReferenceException:
+        sent = True  # 行が一覧から消えた = 送れた
+      if sent:
+        # マッチングの案内は送信の2秒後に出るので、少しだけ様子を見る
+        started = time.time() - timeout + 2.6
+  return (True, None) if sent else (None, None)
+
 
 def return_type(name, wait, wait_time, driver, user_name_list, duplication_user, fst_message, return_foot_img, type_cnt, age_pattern=None):
   # age_pattern 未指定なら従来どおり 10代後半〜20代のみを対象にする
@@ -1924,6 +2183,9 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
   return_type_counted = 0
   mail_icon_cnt = 0
   user_icon_type = 0
+  unconfirmed_cnt = 0
+  # 一覧の行のクラス。SP は ds_user_post_link_item_r、PC は type_list_outer
+  row_cls = "type_list_outer" if is_pc_mode(driver) else "ds_user_post_link_item_r"
   #  タイプをクリック
   nav_flug = nav_item_click("タイプ", driver, wait)
   # if not nav_flug:
@@ -1940,7 +2202,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
   under_scroll_count = 0
   while return_type_counted < type_cnt:
     type_list = driver.find_element(By.ID , value="list_myself")
-    type_users = type_list.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
+    type_users = type_list.find_elements(By.CLASS_NAME, value=row_cls)
     type_users_wait_cnt = 0
     
     if len(type_users) <= user_icon_type: 
@@ -1960,7 +2222,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
         break
     while len(type_users) == 0:
       time.sleep(2)
-      type_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
+      type_users = driver.find_elements(By.CLASS_NAME, value=row_cls)
       type_users_wait_cnt += 1
       if type_users_wait_cnt == 3:
           return return_type_counted
@@ -1994,7 +2256,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(0.5)
-        type_users = type_list.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
+        type_users = type_list.find_elements(By.CLASS_NAME, value=row_cls)
         # print(len(type_users))
       if user_name == "ユーザーネーム取得に失敗しました":
         print("ユーザーネーム取得に失敗しました")
@@ -2038,7 +2300,32 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
         print("タイプ返し: 候補を50人見ても送信できないため終了します")
         return return_type_counted
       continue
+    target_row = type_users[user_icon_type + 1] if duplication_user else type_users[user_icon_type]
     human_click(driver, type_button[0])
+    if is_pc_mode(driver):
+      # PC 版は押した時点でタイプが送られ、確認画面は出ない（サイトの type_list.js）。
+      # 送れたら行が消え、マッチングしたときだけ案内のモーダルが出る。
+      # SP 版のように確認モーダルを待つと、出ないので毎回1件目で中断してしまう。
+      sent, modal = _wait_type_sent_on_list(driver, target_row)
+      if sent is False:
+        print(f"❌ タイプ返しがサイト側で弾かれました: {modal} 送信済み{return_type_counted}件")
+        close_open_modal(driver, wait)
+        return return_type_counted
+      if sent is None:
+        print(f"タイプ返しの結果が確認できないためスキップ: {user_name}")
+        user_icon_type += 1
+        unconfirmed_cnt += 1
+        if unconfirmed_cnt >= 3:
+          print("タイプ返しの結果が3回続けて確認できないため終了します")
+          return return_type_counted
+        continue
+      unconfirmed_cnt = 0
+      return_type_counted += 1
+      print(f"タイプ返し　~{user_name}~ {return_type_counted}件" + ("（マッチング成立）" if modal else ""))
+      driver.get(hm_url(driver, "type_list.php"))
+      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+      time.sleep(0.6)
+      continue
     return_type_counted += 1
     print(f"タイプ返し　~{user_name}~ {return_type_counted}件")
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
@@ -2061,10 +2348,10 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
     human_click(driver, type_confirm[0])
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(0.5)
-    driver.get("https://happymail.co.jp/sp/app/html/type_list.php")
+    driver.get(hm_url(driver, "type_list.php"))
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(0.6)
-    
+
   return return_type_counted
       
 def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type_cnt, return_foot_cnt, return_foot_img, fst_message, matching_daily_limit, daily_limit, oneday_total_match, oneday_total_returnfoot, send_cnt, total_limit=None, age_pattern=None):
@@ -2126,11 +2413,11 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
     except Exception as e:   
       print("マッチング返しエラー")
       print(traceback.format_exc())
-      driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
+      driver.get(hm_url(driver, "mbmenu.php"))
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
     finally:
-      driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
+      driver.get(hm_url(driver, "mbmenu.php"))
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
   if send_cnt == matching_counted:
@@ -2152,14 +2439,19 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
         print(f"{name}：警告画面が出ている可能性があります")
         print(warning_pop)
         return
-      # マイページをクリック
-      nav_list = driver.find_elements(By.ID, value='ds_nav')
-      if not len(nav_list):
-        print(f"{name}: 警告画面が出ている可能性があります。")
-        return
-      mypage = nav_list[0].find_element(By.LINK_TEXT, "マイページ")
-      mypage.click()
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+      # マイページをクリック（SP は下部メニュー #ds_nav、PC は左メニュー）
+      if is_pc_mode(driver):
+        if not _nav_item_click_pc("マイページ", driver, wait):
+          print(f"{name}: マイページに移動できません。警告画面が出ている可能性があります。")
+          return
+      else:
+        nav_list = driver.find_elements(By.ID, value='ds_nav')
+        if not len(nav_list):
+          print(f"{name}: 警告画面が出ている可能性があります。")
+          return
+        mypage = nav_list[0].find_element(By.LINK_TEXT, "マイページ")
+        mypage.click()
+        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
       # 足あとをクリック
       return_footpoint = driver.find_element(By.CLASS_NAME, value="icon-ico_footprint")
@@ -2294,37 +2586,55 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
           ngword_list = ["通報", "業者", "金銭", "条件"]
           if any(ngword in self_introduction_text for ngword in ngword_list):
             print(f'自己紹介文に危険なワードが含まれていました {user_name}')
-            icon_other_div = driver.find_element(By.ID, value="btn-other")
-            other_icon = icon_other_div.find_element(By.TAG_NAME, value="img")
-            human_click(driver, other_icon)
-            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-            time.sleep(1)
-            driver.find_elements(By.CLASS_NAME, value="footer_menu-list-item")[3].click()
-            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-            time.sleep(1)
-            regist_mushi = driver.find_element(By.CLASS_NAME, value="input__form__action__button__pink")
-            human_click(driver, regist_mushi)
-            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-            time.sleep(1)
+            if is_pc_mode(driver):
+              # PC 版には btn-other が無く、右メニューの「無視登録」から登録する
+              regist_ignore_user(driver, wait, user_name)
+            else:
+              icon_other_div = driver.find_element(By.ID, value="btn-other")
+              other_icon = icon_other_div.find_element(By.TAG_NAME, value="img")
+              human_click(driver, other_icon)
+              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+              time.sleep(1)
+              driver.find_elements(By.CLASS_NAME, value="footer_menu-list-item")[3].click()
+              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+              time.sleep(1)
+              regist_mushi = driver.find_element(By.CLASS_NAME, value="input__form__action__button__pink")
+              human_click(driver, regist_mushi)
+              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+              time.sleep(1)
             user_name_list.append(user_name)
             send_status = False
         # メッセージ履歴があるかチェック
         if send_status:
-          mail_field = driver.find_element(By.ID, value="ds_nav")
-          mail_history = mail_field.find_elements(By.ID, value="mail-history")
-          if len(mail_history):
-            display_value = mail_history[0].value_of_css_property("display")
-            if display_value != "none":
-              # print('メール履歴があります')
-              # print(user_name)
-              user_name_list.append(user_name) 
-              send_status = False
-              mail_icon_cnt += 1
+          if is_pc_mode(driver):
+            # PC 版は下部メニュー(#ds_nav)が無い。履歴があると右メニューの
+            # 「メッセージ」(#btn-mail) に mail_history_on が付き「履歴あり」と出る
+            # （サイトの profile_detail_list.js が付け外しする）
+            btn_mail = driver.find_elements(By.ID, value="btn-mail")
+            has_history = bool(btn_mail) and "mail_history_on" in (btn_mail[0].get_attribute("class") or "")
+          else:
+            has_history = False
+            mail_field = driver.find_element(By.ID, value="ds_nav")
+            mail_history = mail_field.find_elements(By.ID, value="mail-history")
+            if len(mail_history):
+              has_history = mail_history[0].value_of_css_property("display") != "none"
+          if has_history:
+            # print('メール履歴があります')
+            # print(user_name)
+            user_name_list.append(user_name)
+            send_status = False
+            mail_icon_cnt += 1
         # メールするをクリック
         if send_status:
-          send_mail = driver.find_element(By.ID, value="btn-mail")
-          send_mail = send_mail.find_element(By.CLASS_NAME, value="icon-float_message")
-          send_mail.click()
+          if is_pc_mode(driver):
+            # PC 版は右メニューの「メッセージ」(#btn-mail 内のリンク)。
+            # サイトの JS がリンクのクリックを受けてメッセージ画面へ移動させる
+            send_mail = driver.find_element(By.CSS_SELECTOR, "#btn-mail a")
+            human_click(driver, send_mail)
+          else:
+            send_mail = driver.find_element(By.ID, value="btn-mail")
+            send_mail = send_mail.find_element(By.CLASS_NAME, value="icon-float_message")
+            send_mail.click()
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(wait_time)
           # 足跡返しを入力
@@ -2338,15 +2648,17 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
           text_area.send_keys("\n")
           time.sleep(random.uniform(0.3, 0.8))
 
-          # 送信（送信前に一呼吸おくのが人間らしい）
+          # 送信（送信前に一呼吸おくのが人間らしい）。
+          # 送信ボタンは画面下に固定されたバーの中にあり、ウィンドウが狭いと
+          # 画面外にはみ出して空振りするので、横スクロールしてから押す。
           send_mail = driver.find_element(By.ID, value="submitButton")
           human_sleep(0.6, 1.8)
-          human_click(driver, send_mail)
+          scroll_into_view_and_click(driver, send_mail, label=f"[{name}] 送信ボタン")
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(wait_time)
           send_msg_elem = driver.find_elements(By.CLASS_NAME, value="message__block__body__text--female")
           reload_cnt = 0
-          most_recent_msg = send_msg_elem[-1]  
+          most_recent_msg = send_msg_elem[-1]
           script = """
             var element = arguments[0];
 
@@ -2400,21 +2712,25 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
             print("足跡返し　送信上限に達しました")
             returnfoot_limit_flug = True
             return [matching_counted, type_counted, return_cnt, matching_limit_flug, returnfoot_limit_flug]
-          driver.get("https://happymail.co.jp/sp/app/html/ashiato.php")
+          driver.get(hm_url(driver, "ashiato.php"))
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(1.5)
         else:
-          user_name_list.append(user_name)       
-          driver.get("https://happymail.co.jp/sp/app/html/ashiato.php")
+          user_name_list.append(user_name)
+          driver.get(hm_url(driver, "ashiato.php"))
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(1.5)
-          # TOPに戻る
-          ds_logo = driver.find_element(By.CLASS_NAME, value="ds_logo")
-          top_link = ds_logo.find_element(By.TAG_NAME, value="a")
-          human_click(driver, top_link)
-          # top_link.click()
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(wait_time)
+          if not is_pc_mode(driver):
+            # TOPに戻る（SP 版の従来の動き）。
+            # PC 版では戻らない: トップには足あと一覧が無いので、次の周で
+            # 足跡ユーザーが見つからず10秒待ち×リロード3回のあと打ち切りになる。
+            # 足あと一覧に留まれば、送らなかった相手は user_name_list で飛ばして次へ進める。
+            ds_logo = driver.find_element(By.CLASS_NAME, value="ds_logo")
+            top_link = ds_logo.find_element(By.TAG_NAME, value="a")
+            human_click(driver, top_link)
+            # top_link.click()
+            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+            time.sleep(wait_time)
 
       # ファイルが存在しているか確認し、削除
       if image_filename:
@@ -2471,8 +2787,9 @@ def set_mutidriver_make_footprints(driver,wait):
   time.sleep(1.5)
   
 def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, type_cnt):
-  if driver.current_url != "https://happymail.co.jp/sp/app/html/mbmenu.php":
-    driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
+  pc = is_pc_mode(driver)
+  if driver.current_url != hm_url(driver, "mbmenu.php"):
+    driver.get(hm_url(driver, "mbmenu.php"))
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(0.5)
   # 足跡と足跡の待機時間の範囲。実際の値は足跡1件ごとに引き直す（下の for ループ内）
@@ -2512,19 +2829,25 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     wait_time = random.uniform(wait_min, wait_max)
     catch_warning_screen(driver)
     # 並びの表示を設定
-    active_tab = driver.find_elements(By.CLASS_NAME, value="active")
-    if not len(active_tab):
-      print("アクティブなタブが見つかりません")
-      print(driver.current_url)
-      time.sleep(2)
-      driver.refresh()
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
+    if pc:
+      # PC 版の .active は一覧の外枠(tab-content)で子が行ではないため、行の有無で判定する。
+      # 左メニューの「プロフ一覧検索」から入っても表示は「プロフ画像」のままなので、
+      # kind_select で「プロフ一覧」に切り替える（profile_list.php?view=0 に移る）。
+      need_list_view = not driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
+    else:
       active_tab = driver.find_elements(By.CLASS_NAME, value="active")
-      
-    children = active_tab[0].find_elements(By.XPATH, "./*")
-    all_have_class = all("ds_user_post_link_item_r" in child.get_attribute("class") for child in children)
-    if not all_have_class:
+      if not len(active_tab):
+        print("アクティブなタブが見つかりません")
+        print(driver.current_url)
+        time.sleep(2)
+        driver.refresh()
+        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        time.sleep(wait_time)
+        active_tab = driver.find_elements(By.CLASS_NAME, value="active")
+
+      children = active_tab[0].find_elements(By.XPATH, "./*")
+      need_list_view = not all("ds_user_post_link_item_r" in child.get_attribute("class") for child in children)
+    if need_list_view:
       sort_order = driver.find_elements(By.ID, value="kind_select")
       if len(sort_order):
         select = Select(sort_order[0])
@@ -2567,13 +2890,17 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       user_icon += 1
       # # メールアイコンが5つ続いたら終了
       if mail_icon_cnt == 5:
-        ds_logo = driver.find_element(By.CLASS_NAME, value="ds_logo")
-        top_link = ds_logo.find_element(By.TAG_NAME, value="a")
-        try:
-          top_link.click()
-        except ElementClickInterceptedException:
-          human_click(driver, top_link)
-        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        if pc:
+          # PC 版にはロゴ(ds_logo)が無いので左メニューの「ホーム」で戻る
+          go_home(driver, wait)
+        else:
+          ds_logo = driver.find_element(By.CLASS_NAME, value="ds_logo")
+          top_link = ds_logo.find_element(By.TAG_NAME, value="a")
+          try:
+            top_link.click()
+          except ElementClickInterceptedException:
+            human_click(driver, top_link)
+          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
         print("送信履歴のあるユーザーが5回続きました")
         return
@@ -2647,7 +2974,12 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
         type_loop_cnt += 1
         if type_loop_cnt == 4:
           break
-      if len(type_button):
+      # PC 版はタイプ済みだとボタンが灰色(type_btn_color_gray)になり、押しても何も起きない
+      already_typed = bool(type_button) and pc and bool(
+        type_button[0].find_elements(By.CLASS_NAME, value="type_btn_color_gray"))
+      if already_typed:
+        print(f"{name}: タイプ済みのためタイプはしません {user_name}")
+      elif len(type_button):
         human_click(driver, type_button[0])
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(4)
@@ -2661,15 +2993,32 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     # プロフを開いたら実際に読んでいるように滞在・スクロールする
     # （開いて即戻るのは閲覧行動として不自然なため）
     human_dwell(driver, random.choice(["low", "normal", "normal", "high"]))
-    # 戻るリンクはページによって無いことがあるので、無ければ一覧へ直接戻る
-    back_links = driver.find_elements(By.CLASS_NAME, value="ds_link_back")
-    if back_links:
-      human_click(driver, back_links[0])
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
-    if "profile_list.php" not in driver.current_url and \
-       "profile_detail_list.php" not in driver.current_url:
-      driver.get("https://happymail.co.jp/sp/app/html/profile_list.php")
+    if pc:
+      # PC 版の「戻る」(ds_link_back) は profile_list.php（表示形式なし）へ飛ぶので、
+      # 毎回「プロフ画像」表示に戻って切り替え直しになる。ブラウザの「戻る」で
+      # 直前の一覧（?view=0 のプロフ一覧）に戻る。
+      try:
+        driver.back()
+        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        time.sleep(wait_time)
+      except Exception as e:
+        print(f"{name}: 一覧へ戻れませんでした（直接移動します）: {type(e).__name__}")
+    else:
+      # 戻るリンクはページによって無いことがあるので、無ければ一覧へ直接戻る
+      back_links = driver.find_elements(By.CLASS_NAME, value="ds_link_back")
+      if back_links:
+        human_click(driver, back_links[0])
+        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+        time.sleep(wait_time)
+    # PC 版は一覧（profile_list.php）に戻れていなければ一覧形式の URL へ直接移動する。
+    # プロフィール画面（profile_detail_list.php）に留まると次の周で行が見つからない。
+    if pc:
+      need_back_to_list = "profile_list.php" not in driver.current_url
+    else:
+      need_back_to_list = ("profile_list.php" not in driver.current_url
+                           and "profile_detail_list.php" not in driver.current_url)
+    if need_back_to_list:
+      driver.get(hm_url(driver, "profile_list.php?view=0" if pc else "profile_list.php"))
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(wait_time)
     # 次の相手へ進める。これが無いと毎回 login_users[user_icon] が同じ人を指し、
@@ -3025,7 +3374,8 @@ def send_fst_message(happy_user_list, driver, wait):
         text_area.send_keys(fst_message)
         # 送信
         send_mail = driver.find_element(By.ID, value="submitButton")
-        send_mail.click()
+        # 画面外で空振りしないよう横スクロールしてから押す
+        scroll_into_view_and_click(driver, send_mail, label=f"[{name}] 送信ボタン")
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
         # 画像があれば送信
@@ -3209,7 +3559,8 @@ def check_new_mail(happy_info, driver, wait, android=False):
                 time.sleep(0.5)
                 # 送信
                 send_mail = driver.find_element(By.ID, value="submitButton")
-                send_mail.click()
+                # 画面外で空振りしないよう横スクロールしてから押す
+                scroll_into_view_and_click(driver, send_mail, label="送信ボタン")
                 wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
                 time.sleep(wait_time)
                 send_msg_elem = driver.find_elements(By.CLASS_NAME, value="message__block__body__text--female")
@@ -3304,8 +3655,8 @@ def check_new_mail(happy_info, driver, wait, android=False):
             time.sleep(0.5)
             # 送信
             send_mail = driver.find_element(By.CLASS_NAME, "icon-message_send")
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", send_mail)
-            send_mail.click()
+            # 画面外で空振りしないよう横スクロールしてから押す
+            scroll_into_view_and_click(driver, send_mail, label="送信ボタン")
             wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
             time.sleep(wait_time)
             send_msg_elem = driver.find_elements(By.CLASS_NAME, value="message__block__body__text--female")
@@ -4520,14 +4871,21 @@ def send_media_file(driver, wait, name, image_path, max_wait=MEDIA_SEND_WAIT_SEC
   画像送信画面のまま止まっていたので、上限を設けて失敗時は「キャンセル」で戻る。
   """
   img_conform = driver.find_element(By.ID, value="media-confirm")
-  plus_icon = driver.find_elements(By.ID, value="ds_js_media_display_btn")
-  if not plus_icon:
-    print(f"  [{name}] 画像の＋アイコンが見つかりません")
-    return False
-  driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", plus_icon[0])
-  time.sleep(1)
-  human_click(driver, plus_icon[0])
-  time.sleep(1)
+  if is_pc_mode(driver):
+    # PC 版には ＋ ボタンが無い。右メニューの「写真・動画」を押すと
+    # サイトの JS が #upload_file をクリックして OS のファイル選択画面が開き、
+    # 自動操作では閉じられなくなる。押さずにファイル欄へ直接ファイルを渡す
+    # （ファイル欄の change イベントで確認画面が出るのは SP と同じ）。
+    time.sleep(random.uniform(0.5, 1.2))
+  else:
+    plus_icon = driver.find_elements(By.ID, value="ds_js_media_display_btn")
+    if not plus_icon:
+      print(f"  [{name}] 画像の＋アイコンが見つかりません")
+      return False
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", plus_icon[0])
+    time.sleep(1)
+    human_click(driver, plus_icon[0])
+    time.sleep(1)
   upload_file = driver.find_element(By.ID, "upload_file")
   upload_file.send_keys(image_path)
 
@@ -5371,8 +5729,9 @@ def return_matching_one(name, driver, wait, fst_message):
     human_sleep(1.0, 2.0)
 
     submit_btn = driver.find_element(By.ID, value="submitButton")
-    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", submit_btn)
-    human_click(driver, submit_btn)
+    # 送信ボタンは画面下に固定されたバーの中にあり scrollIntoView が効かないので、
+    # 横スクロールしてから押す
+    scroll_into_view_and_click(driver, submit_btn, label="送信ボタン")
     wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
     time.sleep(2)
     print(f"  [{name}] → {user_name} にマッチング返し送信完了")
