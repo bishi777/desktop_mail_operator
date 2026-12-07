@@ -48,8 +48,8 @@ def main():
     driver = make_driver(options, port=port)
     wait = WebDriverWait(driver, 10)
 
-    # ユーザーデータ取得
-    user_data = func.get_user_data()
+    # ユーザーデータ取得（準備中のキャラもプロフ編集できるよう include_ready=True）
+    user_data = func.get_user_data(include_ready=True)
     if not user_data or user_data == 2:
         print('ユーザーデータの取得に失敗しました')
         sys.exit(1)
