@@ -3,7 +3,9 @@
 各ループで以下を計測して 0〜100+ の総合スコアを出す:
 
   [足跡]   本日の足跡付け実績 / 予算        … 最大40点（主犯候補: 件数シグネチャ）
-  [メール] 本日のタイプ返し等 / 上限        … 最大30点
+  [メール] 本日やり取りしたユーザー数 / 目安 … 最大30点
+           （やり取り = こちらの送信に相手が一度でも返信したスレッド）
+  [返信]   本日の足跡返し・マッチング返し・タイプ返しの件数（表示のみ・スコア外）
   [疲労]   休憩なしの連続ループ数           … 最大15点（17時間連続運転対策）
   [環境]   webdriver / __hp__fp / timezone / plugins / UA の矛盾检查
 
@@ -70,12 +72,13 @@ def collect_env(driver):
 
 
 def evaluate(driver, foot_used=0, foot_budget=1, msg_used=0, msg_limit=1,
-             loops_since_rest=0):
+             loops_since_rest=0, reply_breakdown=None):
     """全項目を評価して dict を返す。
 
     foot_used / foot_budget : 本日の足跡付け実績と予算（キャラ合算 or 最悪のキャラ）
-    msg_used / msg_limit    : 本日のメッセージ系送信実績と上限
+    msg_used / msg_limit    : 本日やり取りしたユーザー数と目安人数
     loops_since_rest        : 休憩なしで続いているループ数
+    reply_breakdown         : 本日の返信件数 {"matching", "type", "foot"}（表示のみ・スコアには影響しない）
     """
     env = collect_env(driver)
 
@@ -131,6 +134,7 @@ def evaluate(driver, foot_used=0, foot_budget=1, msg_used=0, msg_limit=1,
       "env": env, "env_items": env_items,
       "foot_used": foot_used, "foot_budget": foot_budget,
       "msg_used": msg_used, "msg_limit": msg_limit,
+      "reply_breakdown": reply_breakdown,
       "at": datetime.now(),
     }
 
@@ -145,8 +149,14 @@ def print_report(score):
           f"TOTAL: {s['total']} / DANGER≥{DANGER_THRESHOLD}  →  {icon} {s['level']}")
     _safe_print(f" [足跡]   {s['foot_used']}/{s['foot_budget']}件  {_bar(s['foot_ratio'])}"
           f"  {s['p_foot']:5.1f}pt (max40)")
-    _safe_print(f" [メール] {s['msg_used']}/{s['msg_limit']}件  {_bar(s['msg_ratio'])}"
+    # [メール] = 本日やり取りしたユーザー数（こちらの送信に返信してきた相手）
+    _safe_print(f" [メール] やり取り{s['msg_used']}/{s['msg_limit']}人  {_bar(s['msg_ratio'])}"
           f"  {s['p_msg']:5.1f}pt (max30)")
+    rb = s.get("reply_breakdown")
+    if rb:
+      # 返信系の送信件数（表示のみ・スコアには入れていない）
+      _safe_print(f" [返信]   足跡返し {rb.get('foot', 0)}件 | マッチング返し {rb.get('matching', 0)}件"
+            f" | タイプ返し {rb.get('type', 0)}件")
     _safe_print(f" [疲労]   休憩なし{s['loops_since_rest']}ループ        "
           f"      {s['p_fatigue']:5.1f}pt (max15)")
     if s["env_items"]:
