@@ -26,7 +26,8 @@ def find_matching_tab(driver, login_id, wait):
                 continue
             # マイページでなければ、このタブ内でだけマイページへ移動する
             if 'mypage.php' not in driver.current_url:
-                driver.get("https://happymail.co.jp/sp/app/html/mypage.php")
+                # URL は UA に合わせる（PC デフォルト UA なら /app/html/ の PC 版）
+                driver.get(happymail.hm_url(driver, "mypage.php"))
                 wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
                 time.sleep(1)
             elements = driver.find_elements(By.CLASS_NAME, 'ds_mypage_member_item')

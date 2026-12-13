@@ -2,7 +2,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 import time
-from widget import func, pcmax_2, happymail, progress_report
+from widget import func, pcmax_2, happymail, progress_report, ban_risk
 import settings
 import random
 import os
@@ -12,7 +12,7 @@ import time
 import smtplib
 import traceback
 from selenium.webdriver.support.ui import WebDriverWait
-from datetime import datetime
+from datetime import datetime, timedelta
 import sys
 import argparse
 import re
@@ -51,6 +51,28 @@ def goto(driver, wait, url):
       pass
     return False
 
+
+# --- タブ単位の stealth 再登録 ------------------------------------------
+# Page.addScriptToEvaluateOnNewDocument はターゲット（タブ）ごとに登録される一方、
+# chromedriver の cdc_ 注入は全ターゲットに効く（9222 で実測）。後から開かれた
+# タブには我们的 JS が無いので、handle ごとに初 encounter で一度だけ登録する。
+_stealth_targets = set()
+
+
+def ensure_target_stealth(driver):
+    """現在タブの stealth を（未登録なら）登録する。タブ切替のたびに呼ぶ。"""
+    try:
+        h = driver.current_window_handle
+    except Exception:
+        return
+    if h in _stealth_targets:
+        return
+    try:
+        happymail.stealth_setup(driver)
+        _stealth_targets.add(h)
+    except Exception as e:
+        print(f"[stealth] タブ登録失敗（次回再試行）: {type(e).__name__}: {e}")
+
 # --- ハッピーメール巡回の設定 ---
 # トップの URL は UA に合わせて happymail.hm_url(driver, "mbmenu.php") で作る。
 # PC の UA なら PC 版 (/app/html/)、iPhone 等の UA ならスマホ版 (/sp/app/html/)。
@@ -64,6 +86,10 @@ HAPPY_MATCHING_DAILY_LIMIT = 30  # マッチング返しの1日上限
 HAPPY_RETURNFOOT_DAILY_LIMIT = 30  # 足跡返しの1日上限
 # タイプ返し・足跡返しの実行間隔。1ループ=約10分なので 2 で約20分おき。
 HAPPY_REPLY_EVERY_N_ROLL = 2
+# 足跡付けの1日予算（キャラごと）。従来は毎ループ9〜14件で1日最大1000件超に
+# なり、LADX の行動ログで「10分ごとに11人開いて即戻る」パターンがそのまま残って
+# いた（BAN 主犯の最有力）。予算÷残りループで回す。
+HAPPY_FOOT_DAILY_BUDGET = 60
 
 def reset_metrics_keep_check_date(d: dict, metric_keys=None) -> dict:
     metric_keys = metric_keys or func.progress_metric_keys(func.PROGRESS_METRICS_PCMAX)
@@ -162,7 +188,7 @@ def split_reply_result(result):
   return (0, 0, 0)
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None):
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None):
   """ハッピーメールのタブを巡回して メールチェック → タイプ返し/足跡返し → タイプ付け/足跡付け を行う。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
@@ -176,6 +202,8 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
   """
   if happy_report is None:
     happy_report = {}
+  if happy_foot_counter is None:
+    happy_foot_counter = {}
   if not happy_chara_by_name:
     return
   handles = driver.window_handles
@@ -183,6 +211,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
   for idx, handle in enumerate(handles):
     try:
       driver.switch_to.window(handle)
+      ensure_target_stealth(driver)  # タブごとに stealth（cdc_ トラップ等）を登録
     except Exception as e_switch:
       print(f"⚠️ [happy] タブ {idx+1}/{len(handles)} に切り替えできません: {type(e_switch).__name__}: {e_switch}")
       continue
@@ -309,17 +338,35 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           traceback.print_exc()
 
     # --- タイプ付け / 足跡付け ---
-    # 6〜22時台は毎周、深夜(0〜5時台)はループ3回に1回だけ実行
+    # 6〜22時台は毎周、深夜(0〜5時台)はループ3回に1回だけ実行。
+    # 件数は「1日予算 ÷ 残りループ数」で配分する（毎ループ9〜14件だと
+    # 1日最大1000件超になり、件数そのものが BAN 材料になっていた）。
     do_footprint = (6 <= now.hour < 23) or (0 <= now.hour < 6 and roll_cnt % 3 == 0)
     if do_footprint:
-      mf_cnt = random.randint(9, 14)
-      type_cnt = random.randint(0, 2)
+      today_f = now.date()
+      foot_used = happy_daily_used(happy_foot_counter, name, today_f)
+      # 23時までの残りループ数（1ループ≈10分 → 1時間6ループ）で概算
+      loops_left_today = max(1, (23 - now.hour) * 6 + (5 if now.minute >= 30 else 0))
+      budget_this_roll = max(0, HAPPY_FOOT_DAILY_BUDGET - foot_used)
+      per_roll = budget_this_roll / loops_left_today
+      mf_cnt = random.randint(int(per_roll), int(per_roll) + 2) if per_roll >= 1 else (1 if budget_this_roll > 0 else 0)
+      mf_cnt = min(mf_cnt, budget_this_roll)
+      # ときどき「この周は足跡なし」も人間らしい（15%）
+      if mf_cnt > 0 and random.random() < 0.15:
+        print(f"[happy] {name}: この周は足跡付けスキップ（休む判断）")
+        mf_cnt = 0
+      type_cnt = random.randint(0, 2) if mf_cnt > 0 else 0
       try:
-        print(f"🐾[happy] 足跡付け{mf_cnt}件 タイプ付け{type_cnt}件開始🐾")
-        happymail.mutidriver_make_footprints(
-          name, login_id, password, driver, wait, mf_cnt, type_cnt,
-        )
-        print("[happy] 足跡付け・タイプ付け終了🐾")
+        if mf_cnt > 0 or type_cnt > 0:
+          print(f"🐾[happy] 足跡付け{mf_cnt}件 タイプ付け{type_cnt}件開始🐾 "
+                f"(予算 {foot_used}/{HAPPY_FOOT_DAILY_BUDGET})")
+          happymail.mutidriver_make_footprints(
+            name, login_id, password, driver, wait, mf_cnt, type_cnt,
+          )
+          happy_daily_add(happy_foot_counter, name, today_f, mf_cnt)
+          print("[happy] 足跡付け・タイプ付け終了🐾")
+        else:
+          print(f"[happy] {name} 足跡予算消化済み（{foot_used}/{HAPPY_FOOT_DAILY_BUDGET}）— スキップ")
       except Exception as e:
         print(f"[happy] {name}❌ 足跡付け・タイプ付けでエラー: {type(e).__name__}: {e}")
         traceback.print_exc()
@@ -362,22 +409,29 @@ def main_syori():
   driver = make_driver(options, port=PORT)
   driver.set_page_load_timeout(PAGE_LOAD_TIMEOUT)
   # --- 接続後 stealth: 自動化痕跡を JS で上書き（新規ドキュメント読込前に注入）---
-  # UA に自動追従: iPhone UA のときだけ platform/touch/vendor を iPhone 相当にし、
-  # それ以外(Windows等)では OS 由来の値をそのまま保つ（UAとの矛盾を作らない）。
+  # PC デフォルト UA 運用（--user-agent 非指定）なので、UA・Client Hints・WebGL は
+  # 実物のまま通る。下の iPhone 分岐は死コード（保険として残す）。重要なのは
+  # webdriver / languages の「上書き自体が痕跡」にならないこと。
   _stealth_js = r'''
     (function() {
       const ua = navigator.userAgent || "";
       const isIphone = /iPhone|iPad|iPod/i.test(ua);
 
       // --- UA に依存しない共通の痕跡除去 ---
-      // navigator.webdriver を消す（最重要）
-      try { Object.defineProperty(navigator, 'webdriver', {get: () => undefined}); } catch(e){}
+      // navigator.webdriver: 実Chromeは false を返す。undefined に上書きすると
+      // Fingerprint2 のハッシュに "undefined" という変な値が入りそれ自体が痕跡に
+      //なるため、true のときだけ false に寄せる。
+      try {
+        if (navigator.webdriver === true) {
+          Object.defineProperty(navigator, 'webdriver', {get: () => false});
+        }
+      } catch(e){}
       // window.chrome を最低限それらしく（iPhone Safari には無いので iPhone時は付けない）
       try {
         if (!isIphone && !window.chrome) { window.chrome = {runtime: {}}; }
       } catch(e){}
-      // languages（日本語環境の自然な並び）
-      try { Object.defineProperty(navigator, 'languages', {get: () => ['ja-JP','ja','en-US','en']}); } catch(e){}
+      // languages: 上書きしない。Accept-Language ヘッダは実設定のまま送られるので、
+      // JS だけ ['ja-JP',...] にするとヘッダとの矛盾を作る（実測 ["ja","en-US","en"]）
       // permissions.query の矛盾を修正（notifications が prompt を返すのが自然）
       try {
         const origQuery = window.navigator.permissions && window.navigator.permissions.query;
@@ -424,6 +478,25 @@ def main_syori():
           }
         } catch(e){}
       }
+
+      // --- chromedriver の cdc_ 変数を列挙から隠す -------------------------
+      // chromedriver は全ページに window.cdc_adoQpoasnfa76pfcZLmcfl_*（8個）を注入する
+      // （attach モードでも実測済み）。Object.keys / for-in スキャン検出を回避するため、
+      // 非列挙のアクセサ記述子に差し替える。名詞アクセスは動くので chromedriver 本体も
+      // 正常動作。バイナリパッチ（patch_chromedriver_cdc）は WDAC にブロックされるため
+      // この JS 方式に一本化（2026-12-12 実測）。
+      try {
+        const CDC_NS = "cdc_adoQpoasnfa76pfcZLmcfl_";
+        for (const s of ["Array","Object","Promise","Proxy","ShadowRoot","Symbol","JSON","Window"]) {
+          const name = CDC_NS + s;
+          let v;
+          try { v = window[name]; } catch(e) {}
+          Object.defineProperty(window, name, {
+            configurable: true, enumerable: false,
+            get() { return v; }, set(nv) { v = nv; },
+          });
+        }
+      } catch(e){}
     })();
   '''
   try:
@@ -457,6 +530,12 @@ def main_syori():
   last_post_slot = {}  # キャラごとの最終投稿スロット {name: (date, slot_idx)}
   # ハッピーメールのタイプ返し＋足跡返しの日次カウンタ {name: {"date": date, "count": int}}
   happy_daily_counter = {}
+  # 足跡付けの日次カウンタ（キャラごと・予算制用）{name: {"date", "count"}}
+  happy_foot_counter = {}
+  # --- BAN リスクスコアリングの状態（widget/ban_risk.py）---
+  loops_since_rest = 0      # 休憩なしで続いている連続ループ数（疲労点）
+  danger_notified = False   # デンジャーゾーンの通知メール送信済みフラグ
+  rest_until = None         # 休憩終了時刻（datetime or None）
   # 6時間進捗報告を全ポート分まとめて1通で送るための集計（widget/progress_report.py）
   progress = progress_report.ProgressAggregator("pcmax", PORT, "PCMAX 6時間の進捗報告")
   # ハッピーメール版の進捗報告（PCMAX と同じ仕組み・同じ締め時刻で別メールにする）
@@ -484,6 +563,7 @@ def main_syori():
       # タブが途中で閉じられて handle が無効になっていたらスキップ
       try:
         driver.switch_to.window(handle)
+        ensure_target_stealth(driver)  # タブごとに stealth（cdc_ トラップ等）を登録
         tab_url = driver.current_url
       except Exception as e_switch:
         print(f"⚠️ タブ {idx+1}/{len(handles)} に切り替えできません（閉じられた可能性）: {type(e_switch).__name__}: {e_switch}")
@@ -791,7 +871,7 @@ def main_syori():
 
     # --- ハッピーメール巡回（PCMAXのタブ巡回が終わってから）---
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
@@ -814,6 +894,68 @@ def main_syori():
       else:
         happy_send_flug = True
     happy_progress.flush(mail_info)
+
+    # --- BAN リスクスコアリング（毎ループのターミナル出力）＋デンジャーゾーン検知 ---
+    # 足跡/メールはキャラ合算、予算も在籍キャラ数で按分（ポート単位の見積もり）。
+    _today_risk = datetime.now().date()
+    _n_chara = max(1, len(happy_chara_by_name))
+    foot_used_total = sum(r["count"] for r in happy_foot_counter.values() if r.get("date") == _today_risk)
+    msg_used_total = sum(r["count"] for r in happy_daily_counter.values() if r.get("date") == _today_risk)
+    try:
+      score = ban_risk.evaluate(
+        driver,
+        foot_used=foot_used_total,
+        foot_budget=HAPPY_FOOT_DAILY_BUDGET * _n_chara,
+        msg_used=msg_used_total,
+        msg_limit=HAPPY_REPLY_DAILY_LIMIT * _n_chara,
+        loops_since_rest=loops_since_rest,
+      )
+      ban_risk.print_report(score)
+    except Exception as e:
+      print(f"[ban_risk] スコアリング失敗（続行）: {type(e).__name__}: {e}")
+      score = None
+
+    if score and score["level"] == "DANGER":
+      # デンジャーゾーン → 通知メール1通＋完全休憩（45〜90分、操作しない）
+      if not danger_notified:
+        danger_notified = True
+        rest_min = ban_risk.rest_minutes()
+        rest_until = datetime.now() + timedelta(minutes=rest_min)
+        env_parts = " | ".join(f"{lbl}={'OK' if ok else val}" for lbl, ok, val in score["env_items"])
+        body = (
+          f"BANリスクスコアがデンジャーゾーンに達しました。\n\n"
+          f"ポート: {PORT}\n"
+          f"総合スコア: {score['total']}（DANGER≥{ban_risk.DANGER_THRESHOLD}）\n"
+          f"足跡: {score['foot_used']}/{score['foot_budget']}件 ({score['p_foot']}pt)\n"
+          f"メール: {score['msg_used']}/{score['msg_limit']}件 ({score['p_msg']}pt)\n"
+          f"疲労: 休憩なし{score['loops_since_rest']}ループ ({score['p_fatigue']}pt)\n"
+          f"環境: {env_parts} ({score['p_env']}pt)\n\n"
+          f"ここから {rest_min}分間、すべての操作を停止して休憩します。\n"
+          f"（{score['at'].strftime('%Y-%m-%d %H:%M:%S')}）"
+        )
+        try:
+          func.send_mail(body, mail_info, f"happymail BANリスク 🔴 {PORT}")
+          print(f"[ban_risk] デンジャー通知メールを送信しました")
+        except Exception as e_mail:
+          print(f"[ban_risk] ⚠️ デンジャー通知メールの送信に失敗（休憩は実施）: {type(e_mail).__name__}: {e_mail}")
+      # --- 休憩待ち: rest_until まで何もせず眠る（進捗報告の flush のみ）---
+      if rest_until and datetime.now() < rest_until:
+        remain_min = (rest_until - datetime.now()).total_seconds() / 60
+        print(f"😴 デンジャー休憩に突入: {rest_until.strftime('%H:%M')} まで（約{remain_min:.0f}分）操作停止")
+        while datetime.now() < rest_until:
+          _sleep_s = min(30, max(1.0, (rest_until - datetime.now()).total_seconds()))
+          time.sleep(_sleep_s)
+          progress.flush(mail_info)
+          happy_progress.flush(mail_info)
+        loops_since_rest = 0
+        danger_notified = False
+        rest_until = None
+        print("😴 休憩終了 — 再開します")
+    else:
+      # デンジャーを抜けたら通知フラグをリセット（次のゾーン侵入でもう1回送れる）
+      danger_notified = False
+
+    loops_since_rest += 1
 
     # 1ループの長さを毎回 590〜610 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
     loop_target_sec = random.uniform(590, 610)

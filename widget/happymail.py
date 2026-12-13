@@ -46,7 +46,9 @@ AGE_PATTERN_20S = r"20代|18.?19"                    # 従来の既定（10代�
 AGE_PATTERN_UNDER_35 = r"20代|18.?19|30代前半|30前半"  # 34歳以下相当（30代半ば以降は除外）
 
 # マッチング返しの待機時間の範囲（秒）。1件ごとに引き直して機械的な等間隔を避ける。
-MATCHING_WAIT_RANGE = (1.5, 3.5)
+# （return_matching 本体は独自の 3〜7 秒を使用。ここは return_footpoint 内の
+#   マッチング返し前後の待機で使う）
+MATCHING_WAIT_RANGE = (2.0, 5.0)
 # 足あと一覧（Ajax で後から入る）が出るまで待つ上限秒数。1 秒おきに確認する。
 # ページの読み込みが遅いときはここを伸ばす。超えたらリロード（最大 3 回）。
 FOOTPRINT_LOAD_WAIT_SEC = 10
@@ -821,7 +823,20 @@ def nav_item_click(nav_name, driver, wait):
 
 def login(name, happymail_id, happymail_pass, driver, wait,):
   try:
-    driver.delete_all_cookies()
+    # Cookie は全消しせず「セッション系だけ」消す。
+    # 全部消すと毎回ログインで __hp__fp（Fingerprint2 の指紋）・LadxSid・_ga 等が
+    # 消え、「毎回別ブラウザからログインしている」状態になる（指紋の継続監視と
+    # 真逆で BAN 判定の強い材料）。指紋・追跡系は温存する。
+    _KEEP_COOKIES = {"__hp__fp", "_ga", "_gid", "__lt__cid", "_im_vid"}
+    try:
+      for c in driver.get_cookies():
+        if c["name"] not in _KEEP_COOKIES:
+          try:
+            driver.delete_cookie(c["name"])
+          except Exception:
+            pass
+    except Exception as e:
+      print(f"[login] Cookie整理に失敗（そのまま続行）: {type(e).__name__}: {e}")
     driver.get("https://happymail.jp/login/")
     # loaderが消えるのを待つ
     WebDriverWait(driver, 10).until(
@@ -889,6 +904,15 @@ def login(name, happymail_id, happymail_pass, driver, wait,):
             """, result["code"])
           except Exception as e:
               print(f"❌ reCAPTCHA の解決に失敗: {e}")
+    # 指紋 Cookie の確認: __hp__fp が無いと fprint() がこのブラウザで未実行の証拠。
+    # ban_risk のスコアリングにも載るので、ここでログへ残す。
+    try:
+      _has_fp = driver.execute_script(
+        "return document.cookie.split(';').some(c => c.trim().startsWith('__hp__fp='));")
+      if not _has_fp:
+        print(f"[login] ⚠️ {name}: __hp__fp 指紋Cookieが未生成（fprint() 未実行の可能性）")
+    except Exception:
+      pass
     return False
   except Exception as e:  
     print(f"ログインに失敗しました")
@@ -1027,7 +1051,8 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
       catch_warning_screen(driver)
       only_new_message = driver.find_elements(By.CLASS_NAME, value="ds_message_tab_item")[1]
       # only_new_message = driver.find_elements(By.CLASS_NAME, value="ds_message_tab_item")[2] #未返信
-      only_new_message.click()
+      # 生の .click() は isTrusted:false なので CDP クリックに統一
+      human_click(driver, only_new_message)
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(1)
       new_mail = driver.find_elements(By.CLASS_NAME, value="ds_message_list_mini") 
@@ -1035,7 +1060,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
       if not len(new_mail):
         list_load = driver.find_elements(By.ID, value="load_bL")
         if len(list_load):
-          list_load[0].click()
+          human_click(driver, list_load[0])
         time.sleep(2)
       #新着がある間はループ
       while len(new_mail):
@@ -1087,6 +1112,13 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(2)
           catch_warning_screen(driver)
+          # 人間のようにスレッドを読む（開いて→メッセージをスクロールして→返信）。
+          # 開封即送信は不自然なので、処理前に一度スクロール＋滞在する。
+          try:
+            human_scroll(driver, random.randint(1, 2))
+          except Exception:
+            pass
+          time.sleep(random.uniform(1.5, 4.0))
           # 一覧から取った名前は、遷移先がずれると別人のものになる
           # （実際に「秋葉」さんへ「むーちゃま」と呼びかける誤送信が発生）。
           # 詳細ページのヘッダから取り直して、開いている相手の名前を使う。
@@ -1134,9 +1166,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               return_list.append(
                 f"{name}happymail,{login_id}:{password}\n{user_name}\n"
                 f"【NGワード「{ng}」のため返信せず既読のみ】\n{received_message}")
-              driver.get(message_list_url)
-              wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-              time.sleep(2)
+              _back_to_mail_list(driver, wait, message_list_url)
               new_mail = driver.find_elements(By.CLASS_NAME, value="ds_message_list_mini")
               new_mail_cnt += 1
               loop_cnt += 1
@@ -1234,9 +1264,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               register_mityaiya(driver, wait, name)
               _notify_replies_arrived_while_open(
                 driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-              driver.get(message_list_url)
-              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-              time.sleep(2)
+              _back_to_mail_list(driver, wait, message_list_url)
               new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
               continue
           if len(send_message):
@@ -1459,9 +1487,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           # 未読一覧に出てこなくなるので、一覧に戻る前にここで通知に回す
           _notify_replies_arrived_while_open(
             driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-          driver.get(message_list_url)
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(2)
+          _back_to_mail_list(driver, wait, message_list_url)
           new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
           print(777)
           print(f"新着メール数{len(new_mail)}")
@@ -1981,8 +2007,9 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
   time.sleep(0.4)
   while return_matching_counted < matching_cnt:
-    # 1件ごとに待機時間を引き直す（同じ間隔が続くと機械的に見えるため）
-    wait_time = random.uniform(wait_min, wait_max)
+    # 1件ごとに待機時間を引き直す（同じ間隔が続くと機械的に見えるため）。
+    # マッチング返しは「開いて→即送信」になりがちなので 3〜7 秒に厚く取る。
+    wait_time = random.uniform(3.0, 7.0)
     active = driver.find_element(By.CLASS_NAME, value="active")
     send_status = True
     matching_users = active.find_elements(By.CLASS_NAME, value="type_list_outer")
@@ -2044,8 +2071,15 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
     time.sleep(0.5)
     human_click(driver, message_button)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-    time.sleep(0.5)
+    time.sleep(random.uniform(1.0, 2.5))
     catch_warning_screen(driver)
+    # 人間のようにプロフ・自己紹介を読んでから送信する（開いて即送りは不自然）。
+    # スクロール＋少し滞在してから本文チェックに進む。
+    try:
+      human_scroll(driver, random.randint(1, 2))
+    except Exception:
+      pass
+    time.sleep(random.uniform(1.5, 4.0))
     prof_text = driver.find_elements(By.CLASS_NAME, value="ds_common_text")
     # prof_text = driver.find_elements(By.ID, value="first_m_profile_introduce")
     if len(prof_text):
@@ -2102,7 +2136,9 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
       # CDP で実際の打鍵のように入力する（value 直接代入は Bot 判定されるため）
       human_type(driver, text_area, fst_message)
       time.sleep(random.uniform(0.3, 0.9))
-      text_area.send_keys("\n")
+      # Enter も実打鍵で送る（send_keys("\n") は W3C 経路で insertText と
+      # 入力シグネチャが混在するため、human_press_enter に統一）
+      human_press_enter(driver)
       time.sleep(random.uniform(0.3, 0.8))
       # 送信（送信前に一呼吸おくのが人間らしい）。
       # 送信ボタンは画面下に固定されたバーの中にあり、ウィンドウが狭いと
@@ -2132,14 +2168,10 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
         print("マッチング上限に達しました")
         limit_flug = True
         return return_matching_counted, limit_flug, send_user_list
-      driver.get(matching_list_url)
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
+      _back_to_matching_list(driver, wait, matching_list_url)
     else:
       user_name_list.append(user_name) 
-      driver.get(matching_list_url)
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
+      _back_to_matching_list(driver, wait, matching_list_url)
     catch_warning_screen(driver)
   user_icon = 0
   return return_matching_counted, limit_flug, send_user_list
@@ -2174,6 +2206,62 @@ def _wait_type_sent_on_list(driver, row, timeout=6.0):
         # マッチングの案内は送信の2秒後に出るので、少しだけ様子を見る
         started = time.time() - timeout + 2.6
   return (True, None) if sent else (None, None)
+
+
+def _back_to_mail_list(driver, wait, message_list_url):
+  """メールチェックの処理後、未読一覧へ戻る。
+
+  毎回 driver.get() だと遷移履歴が一直線になるので、半分の確率でブラウザの
+  「戻る」を使う。戻れたら次のメールを開く前にリストを読む（スクロール＋待機）。
+  """
+  if random.random() < 0.5:
+    try:
+      driver.back()
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      if "message_list" in driver.current_url:
+        if random.random() < 0.4:
+          human_scroll(driver, random.randint(1, 2))
+        time.sleep(random.uniform(1.5, 4.0))
+        return
+    except Exception:
+      pass
+  driver.get(message_list_url)
+  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  time.sleep(random.uniform(1.5, 3.5))
+
+
+def _back_to_matching_list(driver, wait, matching_list_url):
+  """マッチング返しの処理後、一覧へ戻る。半分の確率でブラウザの「戻る」。"""
+  if random.random() < 0.5:
+    try:
+      driver.back()
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      if "type_list" in driver.current_url:
+        time.sleep(random.uniform(1.2, 3.0))
+        return
+    except Exception:
+      pass
+  driver.get(matching_list_url)
+  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  time.sleep(random.uniform(1.2, 3.0))
+
+
+def _type_list_pause(driver, wait):
+  """タイプ返し送信後、一拍おいてタイプリストへ戻る。
+
+  送信 → 即 driver.get() で次へ進むと「滞在ゼロ・毎回同じ遷移」の機械パターンに
+ なる。45% の確率で一度現在のページをスクロール（リストを読んでいる形）してから
+ 移動し、遷移後の待機もばらつかせる。
+  """
+  if random.random() < 0.45:
+    try:
+      human_scroll(driver, random.randint(1, 2))
+    except Exception:
+      pass
+    time.sleep(random.uniform(0.8, 2.5))
+  driver.get(hm_url(driver, "type_list.php"))
+  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  time.sleep(random.uniform(0.6, 2.2))
 
 
 def return_type(name, wait, wait_time, driver, user_name_list, duplication_user, fst_message, return_foot_img, type_cnt, age_pattern=None):
@@ -2322,9 +2410,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
       unconfirmed_cnt = 0
       return_type_counted += 1
       print(f"タイプ返し　~{user_name}~ {return_type_counted}件" + ("（マッチング成立）" if modal else ""))
-      driver.get(hm_url(driver, "type_list.php"))
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(0.6)
+      _type_list_pause(driver, wait)
       continue
     return_type_counted += 1
     print(f"タイプ返し　~{user_name}~ {return_type_counted}件")
@@ -2348,9 +2434,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
     human_click(driver, type_confirm[0])
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(0.5)
-    driver.get(hm_url(driver, "type_list.php"))
-    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-    time.sleep(0.6)
+    _type_list_pause(driver, wait)
 
   return return_type_counted
       
@@ -2462,8 +2546,9 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
       catch_warning_screen(driver)
       while return_foot_cnt >= return_cnt + 1:
         # print("足跡返しループ")
-        # 1件ごとに待機時間を引き直す（同じ間隔が続くと機械的に見えるため）
-        wait_time = random.uniform(wait_min, wait_max)
+        # 1件ごとに待機時間を引き直す（同じ間隔が続くと機械的に見えるため）。
+        # 足跡返しは「開いて→即メッセージ」になりがちなので 3〜8 秒に厚く取る。
+        wait_time = random.uniform(3.0, 8.0)
         send_status = True
         f_user = driver.find_elements(By.CLASS_NAME, value="ds_post_head_main_info")
         # ページが完全に読み込まれるまで待機。
@@ -2572,6 +2657,13 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
         catch_warning_screen(driver)
+        # プロフィールを読んでいる形にする（開いて即メッセージは不自然）。
+        # 本文チェックより前に一度スクロール＋少し滞在する。
+        try:
+          human_scroll(driver, random.randint(1, 2))
+        except Exception:
+          pass
+        time.sleep(random.uniform(0.8, 2.5))
         m = driver.find_elements(By.XPATH, value="//*[@id='ds_main']/div/p")
         if len(m):
           print(m[0].text)
@@ -2645,7 +2737,9 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
           # CDP で実際の打鍵のように入力する（value 直接代入は Bot 判定されるため）
           human_type(driver, text_area, return_foot_message)
           time.sleep(random.uniform(0.3, 0.9))
-          text_area.send_keys("\n")
+          # Enter も実打鍵で送る（send_keys("\n") は W3C 経路で insertText と
+          # 入力シグネチャが混在するため、human_press_enter に統一）
+          human_press_enter(driver)
           time.sleep(random.uniform(0.3, 0.8))
 
           # 送信（送信前に一呼吸おくのが人間らしい）。
@@ -2712,9 +2806,19 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
             print("足跡返し　送信上限に達しました")
             returnfoot_limit_flug = True
             return [matching_counted, type_counted, return_cnt, matching_limit_flug, returnfoot_limit_flug]
-          driver.get(hm_url(driver, "ashiato.php"))
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(1.5)
+          # 一覧へ戻る。毎回 driver.get() だと遷移履歴が一直線になるので、
+          # 半分の確率でブラウザの「戻る」を使う（人の動きに寄せる）。
+          if random.random() < 0.5:
+            try:
+              driver.back()
+              wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+            except Exception:
+              driver.get(hm_url(driver, "ashiato.php"))
+              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+          else:
+            driver.get(hm_url(driver, "ashiato.php"))
+            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+          time.sleep(random.uniform(1.2, 3.0))
         else:
           user_name_list.append(user_name)
           driver.get(hm_url(driver, "ashiato.php"))
@@ -3368,10 +3472,10 @@ def send_fst_message(happy_user_list, driver, wait):
       # メール送信
       if send_status:
         do_mail_icon = driver.find_elements(By.CLASS_NAME, value="ds_profile_target_btn")
-        do_mail_icon[0].click()
-        # 初めましてメッセージを入力
+        human_click(driver, do_mail_icon[0])
+        # 初めましてメッセージを入力（value/send_keys 直書きは Bot 判定の材料なので CDP 入力に統一）
         text_area = driver.find_element(By.ID, value="text-message")
-        text_area.send_keys(fst_message)
+        human_type(driver, text_area, fst_message)
         # 送信
         send_mail = driver.find_element(By.ID, value="submitButton")
         # 画面外で空振りしないよう横スクロールしてから押す
@@ -3555,7 +3659,7 @@ def check_new_mail(happy_info, driver, wait, android=False):
                 time.sleep(0.5)
                 human_type(driver, text_area, conditions_message)
                 time.sleep(0.5)
-                text_area.send_keys("\n")
+                human_press_enter(driver)
                 time.sleep(0.5)
                 # 送信
                 send_mail = driver.find_element(By.ID, value="submitButton")
@@ -3651,7 +3755,7 @@ def check_new_mail(happy_info, driver, wait, android=False):
             human_click(driver, text_area)
             human_type(driver, text_area, fst_message.format(name=user_name))
             time.sleep(0.5)
-            text_area.send_keys("\n")
+            human_press_enter(driver)
             time.sleep(0.5)
             # 送信
             send_mail = driver.find_element(By.CLASS_NAME, "icon-message_send")
@@ -4146,8 +4250,8 @@ def profile_edit_without_login(chara_data, driver, wait):
   if warning:
     print(f"{chara_data['name']} {warning}")
     return
-  # マイページへ直接移動
-  driver.get("https://happymail.co.jp/sp/app/html/mypage.php")
+  # マイページへ直接移動（URL は UA に合わせる。PC デフォルト UA なら PC 版）
+  driver.get(hm_url(driver, "mypage.php"))
   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
   time.sleep(2)
   # プロフィールをクリック
@@ -4156,24 +4260,32 @@ def profile_edit_without_login(chara_data, driver, wait):
   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
   time.sleep(6)
   # name
+  # SP は同ページの入力欄、PC（profile.php）は nickname_frame のクリックで
+  # nickname_setting.php へ遷移し、そこに textarea.text_content と div#save がある
+  # （2026-12-12 実機確認）。クリック後は readyState 待ち＋少し待ってから見る。
   name_form = driver.find_elements(By.ID, value="nickname_frame")
   driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", name_form[0])
   human_click(driver, name_form[0])
   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-  time.sleep(1.5)
+  time.sleep(2)
   # text_content
   name_text_area = driver.find_elements(By.CLASS_NAME, value="text_content")
-  if name_text_area[0].get_attribute("value") != chara_data["name"]:
-    name_text_area[0].clear()
-    name_text_area[0].send_keys(chara_data["name"])
+  if not name_text_area:
+    print("  名前: .text_content が見つかりません（スキップ）")
+  elif name_text_area[0].get_attribute("value") != chara_data["name"]:
+    human_type(driver, name_text_area[0], chara_data["name"])
     time.sleep(1)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     save_button = driver.find_elements(By.ID, value="save")
-    save_button[0].click()
+    if save_button:
+      scroll_into_view_and_click(driver, save_button[0], label="名前 保存ボタン")
     time.sleep(2)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-    modal_save_button = driver.find_elements(By.CLASS_NAME, value="modal-button-blue")
-    modal_save_button[0].click()
+    # 確認モーダルは SP 版にある作り。PC 版では出ないことがあるので「あれば押す」。
+    modal_save_button = [b for b in driver.find_elements(By.CLASS_NAME, value="modal-button-blue")
+                         if b.is_displayed()]
+    if modal_save_button:
+      human_click(driver, modal_save_button[0])
     time.sleep(2)
     print(f"名前:{chara_data['name']}")
   else:
@@ -4398,7 +4510,7 @@ def profile_edit_without_login(chara_data, driver, wait):
   # 自己紹介
   self_promotion = chara_data.get("self_promotion")
   if self_promotion:
-    driver.get("https://happymail.co.jp/sp/app/html/profileComment.php")
+    driver.get(hm_url(driver, "profileComment.php"))
     wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
     time.sleep(2)
     textarea = driver.find_elements(By.ID, "self_introduction")
@@ -4453,7 +4565,8 @@ HAPPYMAIL_AREA_MAP = {
 
 def set_search_conditions(chara_data, driver, wait):
   """プロフ一覧検索の検索条件を設定して保存する"""
-  driver.get("https://happymail.co.jp/sp/app/html/profile_list_search.php")
+  # URL は UA に合わせる（PC デフォルト UA なら /app/html/ の PC 版）
+  driver.get(hm_url(driver, "profile_list_search.php"))
   wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
   time.sleep(2)
 
@@ -5005,7 +5118,7 @@ def set_footprint_settings(driver, wait):
     女性を表示する : OFF(男性のみ) (view=1)
   既に正しければ何も変更せず、保存も行わない。
   """
-  driver.get("https://happymail.co.jp/sp/app/html/ashiato_setting.php")
+  driver.get(hm_url(driver, "ashiato_setting.php"))
   wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
   time.sleep(1.5)
 
@@ -5875,13 +5988,35 @@ def return_foot_message_roll(name, driver, wait, login_id, password, return_foot
 # human_sleep は widget/human_input.py に共通化（下の import で再公開）
 
 def human_scroll(driver, times=None):
-  """人間的なスクロール動作を模倣"""
+  """人間的なスクロール動作を模倣（本物の wheel イベント）。
+
+  window.scrollBy は scroll イベントは出るが wheel/タッチのデルタが残らないため、
+  スクロール深さを計測している側（LADX 等）には「キーボード的なスクロール」に見える。
+  CDP の Input.dispatchMouseEvent(type=mouseWheel) は実際のホイールと同じ経路を
+  通るので、40〜120px の tick に分割してランダム間隔で送る。
+  """
   if times is None:
     times = random.randint(1, 3)
+  try:
+    cx = driver.execute_script("return Math.round((window.innerWidth||800)/2);") or 400
+    cy = driver.execute_script("return Math.round((window.innerHeight||600)*0.6);") or 360
+  except Exception:
+    cx, cy = 400, 360
   for _ in range(times):
-    scroll_amount = random.randint(100, 400)
-    driver.execute_script(f'window.scrollBy(0, {scroll_amount});')
-    time.sleep(random.uniform(0.3, 1.0))
+    remaining = random.randint(150, 500)
+    while remaining > 0:
+      dy = min(remaining, random.randint(40, 120))
+      try:
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+          "type": "mouseWheel", "x": cx, "y": cy,
+          "deltaX": 0, "deltaY": dy})
+      except Exception:
+        # wheel が届かなければ JS スクロールにフォールバック（痕跡は弱いが止まらない）
+        driver.execute_script(f"window.scrollBy(0, {dy});")
+      remaining -= dy
+      time.sleep(random.uniform(0.03, 0.12))
+    # 読んでから次のスクロールまで
+    time.sleep(random.uniform(0.4, 1.2))
 
 
 def human_dwell(driver, interest_level="normal"):
@@ -5909,24 +6044,35 @@ def human_dwell(driver, interest_level="normal"):
 # 既存コードが happymail.human_click(...) のまま呼べるよう再公開する。
 from widget.human_input import (  # noqa: E402,F401
   _element_center, human_click, human_type, human_sleep, ensure_focused,
+  human_press_enter,
 )
 
 
 def stealth_setup(driver):
-  """自動化痕跡を除去する (debug_drivers_ph_ch_fm.py と同一の強化版)。
-  UA に自動追従: iPhone UA のときだけ platform/touch/vendor/WebGL を iPhone 相当にし、
-  それ以外(Windows/Mac等)では OS 由来の値をそのまま保つ(UAとの矛盾を作らない)。"""
+  """自動化痕跡を除去する（PC デフォルト UA 版）。
+
+  --user-agent を指定しない運用なので、UA・Client Hints・WebGL は実物のまま通る。
+  iPhone 偽装の分岐も Emulation.setUserAgentOverride も不要
+  （sec-ch-ua-platform: "Windows" と navigator.platform=iPhone の矛盾を作るため）。
+  残すのは chromedriver 接続が残りうるものだけ:
+    - navigator.webdriver → true のときだけ false に（実Chromeは false。
+      undefined に上書きすると Fingerprint2 のハッシュに "undefined" という
+      変な値が入り、それ自体が痕跡になる）
+    - window.chrome.runtime の最低限
+    - permissions.query の notifications 整合
+  languages は上書きしない（Accept-Language ヘッダと矛盾するため）。
+  """
   _stealth_js = r'''
     (function() {
-      const ua = navigator.userAgent || "";
-      const isIphone = /iPhone|iPad|iPod/i.test(ua);
-
-      // --- UA に依存しない共通の痕跡除去 ---
-      try { Object.defineProperty(navigator, 'webdriver', {get: () => undefined}); } catch(e){}
+      // navigator.webdriver: true のときだけ false に寄せる（実測では既に false）
       try {
-        if (!isIphone && !window.chrome) { window.chrome = {runtime: {}}; }
+        if (navigator.webdriver === true) {
+          Object.defineProperty(navigator, 'webdriver', {get: () => false});
+        }
       } catch(e){}
-      try { Object.defineProperty(navigator, 'languages', {get: () => ['ja-JP','ja','en-US','en']}); } catch(e){}
+      // window.chrome を最低限それらしく
+      try { if (!window.chrome) { window.chrome = {runtime: {}}; } } catch(e){}
+      // permissions.query の矛盾を修正（notifications が prompt を返すのが自然）
       try {
         const origQuery = window.navigator.permissions && window.navigator.permissions.query;
         if (origQuery) {
@@ -5937,55 +6083,40 @@ def stealth_setup(driver):
           );
         }
       } catch(e){}
+      // plugins が空のときだけ実物っぽいダミー（実Chromeは5個あり通常発動しない）
+      try {
+        if (navigator.plugins.length === 0) {
+          Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
+        }
+      } catch(e){}
 
-      if (isIphone) {
-        // --- iPhone UA のときだけ iPhone 相当の値に偽装(UAと整合させる) ---
-        try { Object.defineProperty(navigator, 'platform', {get: () => 'iPhone'}); } catch(e){}
-        try { Object.defineProperty(navigator, 'vendor', {get: () => 'Apple Computer, Inc.'}); } catch(e){}
-        try { Object.defineProperty(navigator, 'maxTouchPoints', {get: () => 5}); } catch(e){}
-        try { Object.defineProperty(navigator, 'plugins', {get: () => []}); } catch(e){}
-        try { Object.defineProperty(navigator, 'mimeTypes', {get: () => []}); } catch(e){}
-        try {
-          const getParam = WebGLRenderingContext.prototype.getParameter;
-          WebGLRenderingContext.prototype.getParameter = function(p) {
-            if (p === 37445) return 'Apple Inc.';
-            if (p === 37446) return 'Apple GPU';
-            return getParam.apply(this, arguments);
-          };
-          if (window.WebGL2RenderingContext) {
-            const getParam2 = WebGL2RenderingContext.prototype.getParameter;
-            WebGL2RenderingContext.prototype.getParameter = function(p) {
-              if (p === 37445) return 'Apple Inc.';
-              if (p === 37446) return 'Apple GPU';
-              return getParam2.apply(this, arguments);
-            };
-          }
-        } catch(e){}
-      } else {
-        try {
-          if (navigator.plugins.length === 0) {
-            Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
-          }
-        } catch(e){}
-      }
+      // --- chromedriver の cdc_ 変数を列挙から隠す -------------------------
+      // chromedriver は全ページに window.cdc_adoQpoasnfa76pfcZLmcfl_*（8個）を
+      // 定義する（attach モードでも注入されることを 9222 で実測）。Object.keys /
+      // for-in スキャンは定番の検出方法なので、非列挙のアクセサ記述子に差し替える。
+      //   - 名詞アクセスはそのまま動く → chromedriver 本体の要素検索も正常
+      //   - 列挙には出ない → スキャン系検出を回避
+      //   - 注入より先に走っても後で走っても成立（順序非依存）
+      // ※バイナリパッチ（patch_chromedriver_cdc）は WDAC/App Control にブロック
+      //   されるため、この JS 方式に一本化した（2026-12-12 実測）。
+      try {
+        const CDC_NS = "cdc_adoQpoasnfa76pfcZLmcfl_";
+        for (const s of ["Array","Object","Promise","Proxy","ShadowRoot","Symbol","JSON","Window"]) {
+          const name = CDC_NS + s;
+          let v;
+          try { v = window[name]; } catch(e) {}
+          Object.defineProperty(window, name, {
+            configurable: true, enumerable: false,
+            get() { return v; }, set(nv) { v = nv; },
+          });
+        }
+      } catch(e){}
     })();
   '''
   try:
     driver.execute_cdp_cmd('Page.addScriptToEvaluateOnNewDocument', {'source': _stealth_js})
   except Exception as e:
     print(f"[stealth] JS注入スキップ（{type(e).__name__}: {e}）")
-  # navigator.platform は read-only で JS 上書きが効かない環境があるため、
-  # UA が iPhone のときだけ CDP レベルで platform=iPhone を確実に設定する。
-  try:
-    _real_ua = driver.execute_script("return navigator.userAgent;") or ""
-    if any(k in _real_ua for k in ("iPhone", "iPad", "iPod")):
-      driver.execute_cdp_cmd('Emulation.setUserAgentOverride', {
-        'userAgent': _real_ua,
-        'platform': 'iPhone',
-      })
-      print("[stealth] iPhone UA 検出 → platform=iPhone を CDP で設定")
-  except Exception as e:
-    print(f"[stealth] platform 設定スキップ（{type(e).__name__}: {e}）")
 
 
 def generate_fst_message_with_ai(chara_name, base_message, profile):
