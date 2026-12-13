@@ -90,6 +90,10 @@ HAPPY_REPLY_EVERY_N_ROLL = 2
 # なり、LADX の行動ログで「10分ごとに11人開いて即戻る」パターンがそのまま残って
 # いた（BAN 主犯の最有力）。予算÷残りループで回す。
 HAPPY_FOOT_DAILY_BUDGET = 60
+# BANリスクスコア [メール] の分母: 1日にやり取りしたユーザー数の目安（キャラごと）。
+# やり取り = こちらの送信に相手が一度でも返信したスレッド。この人数に達すると [メール] が満点(30pt)。
+# 表示・スコア用で、返信を止める上限ではない。
+HAPPY_EXCHANGE_DAILY_LIMIT = 50
 
 def reset_metrics_keep_check_date(d: dict, metric_keys=None) -> dict:
     metric_keys = metric_keys or func.progress_metric_keys(func.PROGRESS_METRICS_PCMAX)
@@ -188,7 +192,26 @@ def split_reply_result(result):
   return (0, 0, 0)
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None):
+def happy_today_total(daily_counter, today):
+  """日次カウンタ {name: {"date", "count"}} の本日分をキャラ合算で返す。"""
+  return sum(r["count"] for r in daily_counter.values() if r.get("date") == today)
+
+
+def happy_exchange_set(exchange_users, name, today):
+  """キャラ name の本日やり取りした相手の集合を返す。日付が変わっていたら空にする。"""
+  rec = exchange_users.get(name)
+  if rec is None or rec["date"] != today:
+    rec = {"date": today, "users": set()}
+    exchange_users[name] = rec
+  return rec["users"]
+
+
+def happy_exchange_total(exchange_users, today):
+  """本日やり取りしたユーザー数（キャラ合算。同じ相手でもキャラが違えば別に数える）。"""
+  return sum(len(r["users"]) for r in exchange_users.values() if r.get("date") == today)
+
+
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None):
   """ハッピーメールのタブを巡回して メールチェック → タイプ返し/足跡返し → タイプ付け/足跡付け を行う。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
@@ -199,11 +222,19 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
                        呼び出し元で保持し、日付が変わると自動的にリセットされる。
   happy_report: 6時間進捗報告の集計 {name: {項目: 件数, "check_date": ...}}。
                 呼び出し元で保持し、締めのたびにリセットされる。
+  happy_reply_counters: 返信の種類別の日次実績 {"matching"|"type"|"foot": {name: {"date", "count"}}}。
+                        BANリスクスコアの [返信] 表示用（上限判定には使わない）。
+  happy_exchange_users: 本日やり取りした相手 {name: {"date", "users": set}}。
+                        BANリスクスコアの [メール]（やり取り人数）用。
   """
   if happy_report is None:
     happy_report = {}
   if happy_foot_counter is None:
     happy_foot_counter = {}
+  if happy_reply_counters is None:
+    happy_reply_counters = {"matching": {}, "type": {}, "foot": {}}
+  if happy_exchange_users is None:
+    happy_exchange_users = {}
   if not happy_chara_by_name:
     return
   handles = driver.window_handles
@@ -275,6 +306,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           confirmation_mail, return_foot_img, gmail_address, gmail_password,
           HAPPY_RETURN_CHECK_CNT, False, chara_prompt,
           post_title=post_title, stats=stats,
+          exchange_users=happy_exchange_set(happy_exchange_users, name, now.date()),
         )
         print("新着メールチェック終了💌")
         if happymail_new:
@@ -332,6 +364,9 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           stats["matching_return"] += matching_n
           stats["type_return"] += type_n
           stats["foot_return"] += foot_n
+          happy_daily_add(happy_reply_counters["matching"], name, today, matching_n)
+          happy_daily_add(happy_reply_counters["type"], name, today, type_n)
+          happy_daily_add(happy_reply_counters["foot"], name, today, foot_n)
           print(f"[happy] タイプ返し・足跡返し終了 今回{sent}件 / 本日{happy_daily_used(happy_daily_counter, name, today)}件🏃‍♀️")
         except Exception as e:
           print(f"[happy] {name}❌ タイプ返し・足跡返しでエラー: {type(e).__name__}: {e}")
@@ -532,6 +567,10 @@ def main_syori():
   happy_daily_counter = {}
   # 足跡付けの日次カウンタ（キャラごと・予算制用）{name: {"date", "count"}}
   happy_foot_counter = {}
+  # 返信の種類別の日次カウンタ（BANリスクスコアの内訳表示用）
+  happy_reply_counters = {"matching": {}, "type": {}, "foot": {}}
+  # 本日やり取りした相手（BANリスクスコアの [メール] 用）{name: {"date", "users": set}}
+  happy_exchange_users = {}
   # --- BAN リスクスコアリングの状態（widget/ban_risk.py）---
   loops_since_rest = 0      # 休憩なしで続いている連続ループ数（疲労点）
   danger_notified = False   # デンジャーゾーンの通知メール送信済みフラグ
@@ -871,7 +910,7 @@ def main_syori():
 
     # --- ハッピーメール巡回（PCMAXのタブ巡回が終わってから）---
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
@@ -899,16 +938,20 @@ def main_syori():
     # 足跡/メールはキャラ合算、予算も在籍キャラ数で按分（ポート単位の見積もり）。
     _today_risk = datetime.now().date()
     _n_chara = max(1, len(happy_chara_by_name))
-    foot_used_total = sum(r["count"] for r in happy_foot_counter.values() if r.get("date") == _today_risk)
-    msg_used_total = sum(r["count"] for r in happy_daily_counter.values() if r.get("date") == _today_risk)
+    foot_used_total = happy_today_total(happy_foot_counter, _today_risk)
+    # [メール] = 本日やり取りしたユーザー数（こちらの送信に返信してきた相手）
+    exchange_total = happy_exchange_total(happy_exchange_users, _today_risk)
+    # [返信] = タイプ返し・足跡返し・マッチング返しの件数（表示のみ）
+    reply_breakdown = {k: happy_today_total(c, _today_risk) for k, c in happy_reply_counters.items()}
     try:
       score = ban_risk.evaluate(
         driver,
         foot_used=foot_used_total,
         foot_budget=HAPPY_FOOT_DAILY_BUDGET * _n_chara,
-        msg_used=msg_used_total,
-        msg_limit=HAPPY_REPLY_DAILY_LIMIT * _n_chara,
+        msg_used=exchange_total,
+        msg_limit=HAPPY_EXCHANGE_DAILY_LIMIT * _n_chara,
         loops_since_rest=loops_since_rest,
+        reply_breakdown=reply_breakdown,
       )
       ban_risk.print_report(score)
     except Exception as e:
@@ -927,7 +970,9 @@ def main_syori():
           f"ポート: {PORT}\n"
           f"総合スコア: {score['total']}（DANGER≥{ban_risk.DANGER_THRESHOLD}）\n"
           f"足跡: {score['foot_used']}/{score['foot_budget']}件 ({score['p_foot']}pt)\n"
-          f"メール: {score['msg_used']}/{score['msg_limit']}件 ({score['p_msg']}pt)\n"
+          f"メール(やり取りしたユーザー): {score['msg_used']}/{score['msg_limit']}人 ({score['p_msg']}pt)\n"
+          f"返信: 足跡返し {reply_breakdown['foot']}件 / マッチング返し {reply_breakdown['matching']}件"
+          f" / タイプ返し {reply_breakdown['type']}件\n"
           f"疲労: 休憩なし{score['loops_since_rest']}ループ ({score['p_fatigue']}pt)\n"
           f"環境: {env_parts} ({score['p_env']}pt)\n\n"
           f"ここから {rest_min}分間、すべての操作を停止して休憩します。\n"

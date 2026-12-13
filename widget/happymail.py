@@ -595,6 +595,33 @@ def _get_detail_partner_name(driver):
     return None
 
 
+def _detail_exchange_info(driver):
+  """メッセージ詳細ページから (相手ID, やり取り成立か) を返す。
+
+  やり取り成立 = こちらが送ったメッセージより後に、相手からの受信メッセージがある
+  （こちらの送信に一度でも返信している）。相手から先に来ただけのスレッドは不成立。
+  相手IDは「○○さんのプロフィール」リンク（profile_detail.php?tid=）から取る。
+  取れなければ None（呼び出し元は表示名で代用する）。
+  """
+  try:
+    info = driver.execute_script("""
+      const seq = [...document.querySelectorAll('.message__block')].map(b =>
+        b.classList.contains('message__block--send') ? 'S' :
+        (b.classList.contains('message__block--receive') ? 'R' : '')).join('');
+      const firstSend = seq.indexOf('S');
+      const replied = firstSend >= 0 && seq.lastIndexOf('R') > firstSend;
+      let tid = null;
+      for (const a of document.querySelectorAll('a[href*="profile_detail.php"]')) {
+        const m = (a.getAttribute('href') || '').match(/[?&]tid=(\\d+)/);
+        if (m) { tid = m[1]; break; }
+      }
+      return {replied: replied, tid: tid};
+    """) or {}
+    return info.get("tid"), bool(info.get("replied"))
+  except Exception:
+    return None, False
+
+
 def _received_texts(driver):
   """詳細ページに表示されている受信メッセージの本文を、上から順に返す。
 
@@ -1015,10 +1042,13 @@ def start_the_drivers_login(mail_info, happymail_list, headless, base_path, tab)
     print("エラーが発生しました:", e)
     traceback.print_exc()
   
-def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_message, fst_message, post_return_message, second_message, conditions_message, confirmation_mail, mail_img, gmail_address, gmail_password, return_check_cnt, android,  chara_prompt, post_title="", stats=None):
+def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_message, fst_message, post_return_message, second_message, conditions_message, confirmation_mail, mail_img, gmail_address, gmail_password, return_check_cnt, android,  chara_prompt, post_title="", stats=None, exchange_users=None):
     """stats に dict を渡すと、進捗報告用に件数を足し込む
     （check_first / check_second / gmail_condition / check_more / ng_skip と、
-    最後に処理したメールの到着時刻 check_date）。"""
+    最後に処理したメールの到着時刻 check_date）。
+
+    exchange_users に set を渡すと、開いた新着が「こちらの送信への返信」だった相手を
+    相手ID（取れなければ "name:表示名"）で追加する（BANリスクスコアのやり取り人数用）。"""
     def _count(key):
       if stats is not None:
         stats[key] = stats.get(key, 0) + 1
@@ -1126,6 +1156,14 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           if detail_name and detail_name != user_name:
             print(f"  [{name}] 相手名を一覧({user_name})から詳細({detail_name})に補正します")
             user_name = detail_name
+          # やり取り人数の集計（NGワードで返信しない相手も、返信してきた事実は数える）
+          if exchange_users is not None:
+            partner_id, replied = _detail_exchange_info(driver)
+            if replied:
+              key = partner_id or f"name:{user_name}"
+              if key not in exchange_users:
+                exchange_users.add(key)
+                print(f"  [{name}] やり取りユーザー: {user_name}（本日{len(exchange_users)}人目）")
           send_message = driver.find_elements(By.CLASS_NAME, value="message__block--send")
           send_me_length = len(send_message)
           received_elem = driver.find_elements(By.CLASS_NAME, "message__block--receive")
