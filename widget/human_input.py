@@ -175,11 +175,11 @@ def human_click(driver, element, move_steps=None):
     ensure_focused(driver)
     x, y = _element_center(driver, element)
     if move_steps is None:
-      # mouseMoved はアイドル後に CDP が 5 秒きっかりでタイムアウトすることがあり
-      # （9222 で実測）、点数を増やすと 1 クリックに 80 秒以上かかってしまう。
-      # 先行イベントは少数でも isTrusted:true と「移動してから押した」痕跡は残るので
-      # 既定は 1〜2 点に抑える。軌跡を増やしたいときだけ move_steps を指定する。
-      move_steps = random.randint(1, 2)
+      # 本物のマウスは移動中に数十個の mouseMoved を出すので、1〜2 点だと
+      # 「テレポートして押した」に見える（Bot 判定の材料）。4〜9 点上げる。
+      # 5 秒タイムアウトはアイドル後の最初の 1 回だけ起きる（9222 で実測）ため、
+      # 2 点目以降は即応答で、合計でも 0.3〜0.8 秒程度に収まる。
+      move_steps = random.randint(4, 9)
 
     # 始点: 直前のカーソル位置。無ければ画面内の適当な位置から。
     if _last_cursor["x"] is None:
@@ -248,6 +248,65 @@ def human_click(driver, element, move_steps=None):
       return True
 
 
+def _set_clipboard_windows(text):
+  """OS のクリップボードに UTF-16 で入れる（Win32 API 直呼び）。
+
+  clip.exe だと OEM コードページで日本語が壊れるため ctypes を使う。
+  成功したら True。失敗しても human_type は insertText にフォールバックする。
+  """
+  try:
+    import ctypes
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE, GMEM_ZEROINIT = 0x0002, 0x0040
+    kernel32 = ctypes.windll.kernel32
+    user32 = ctypes.windll.user32
+    # win64 では HGLOBAL/ポインタが既定の c_int に切り詰められて壊れるため、
+    # 必ず明示的な型を指定する（これがないと GlobalLock が無効ポインタを返す）
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    # クリップボードは他プロセスが一時的にロックすることがあるので少しリトライ
+    opened = False
+    for _ in range(5):
+      if user32.OpenClipboard(None):
+        opened = True
+        break
+      time.sleep(0.1)
+    if not opened:
+      return False
+    try:
+      user32.EmptyClipboard()
+      data = text.encode("utf-16-le") + b"\x00\x00"
+      mem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(data))
+      ptr = kernel32.GlobalLock(mem)
+      if not ptr:
+        return False
+      ctypes.memmove(ptr, data, len(data))
+      kernel32.GlobalUnlock(mem)
+      user32.SetClipboardData(CF_UNICODETEXT, mem)
+      return True
+    finally:
+      user32.CloseClipboard()
+  except Exception:
+    return False
+
+
+def human_press_enter(driver):
+  """Enter を実打鍵（CDP keyDown/keyUp）で送る。
+
+  send_keys("\\n") は W3C 経路で insertText(CDP) と混在すると
+  入力経路のシグネチャが不統一になるため、まとめてこちらを使う。
+  """
+  for etype in ("keyDown", "keyUp"):
+    driver.execute_cdp_cmd("Input.dispatchKeyEvent", {
+      "type": etype, "key": "Enter", "code": "Enter",
+      "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+
+
 def human_type(driver, element, text, clear=True):
   """CDP で「定型文を貼り付ける」操作としてテキストを入力する。
 
@@ -290,8 +349,25 @@ def human_type(driver, element, text, clear=True):
             "arguments[0].dispatchEvent(new Event('input',{bubbles:true}));", element)
         return True
     if text:
-      # 貼り付け（選択範囲があれば置き換わる）
-      driver.execute_cdp_cmd("Input.insertText", {"text": text})
+      # 本物の貼り付けシグネチャ: OSクリップボード → Ctrl+V の実 keydown/up。
+      # insertText だけだと「キーイベントなし・paste イベントなし・0ms で全文出現」が
+      # 毎回反復し、貼り付けの真似として不自然（keydown + input(paste) が人の形）。
+      pasted = False
+      try:
+        if _set_clipboard_windows(text):
+          for etype in ("keyDown", "keyUp"):
+            driver.execute_cdp_cmd("Input.dispatchKeyEvent", {
+              "type": etype, "key": "v", "code": "KeyV",
+              "windowsVirtualKeyCode": 86, "nativeVirtualKeyCode": 86,
+              "modifiers": 2})  # 2 = Ctrl
+          time.sleep(random.uniform(0.15, 0.4))
+          cur = driver.execute_script("return arguments[0].value || '';", element)
+          pasted = (text[:20] in cur) or (clear and cur == text)
+      except Exception:
+        pasted = False
+      if not pasted:
+        # Ctrl+V が効かない環境は従来どおり insertText にフォールバック
+        driver.execute_cdp_cmd("Input.insertText", {"text": text})
       # 貼った内容をざっと確認する間
       time.sleep(random.uniform(0.3, 0.9))
     return True

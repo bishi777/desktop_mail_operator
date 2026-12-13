@@ -30,3 +30,8 @@ launchd_stderr.log
 launchd_stdout.log
 logs/launchd_err.log
 logs/launchd_out.log
+
+# 手動バックアップ（2026-06-30 BAN対策改修前の退避）
+_bak_*/
+.tmp/
+
