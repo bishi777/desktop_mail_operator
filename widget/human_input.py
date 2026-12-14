@@ -158,58 +158,52 @@ def _bezier_point(p0, p1, p2, p3, t):
           + 3 * u * t * t * p2 + t * t * t * p3)
 
 
-def human_click(driver, element, move_steps=None):
-  """CDP で実際のマウス操作を再現してクリックする。
+def _glide(driver, tx, ty, steps=None):
+  """直前のカーソル位置から (tx,ty) まで mouseMoved で滑らかに移動する。
 
-  直前のカーソル位置からベジェ曲線を描いて対象まで移動し、
-  mouseMoved（複数回）→ mousePressed → mouseReleased を送る。
-  isTrusted:true かつ先行イベント付きになり、JS クリックの痕跡が残らない。
-
-  mouseMoved はホバー処理やレイアウト再計算の完了を待つため
-  1回あたり数秒かかることがあるが、BAN されるよりは遅い方がよいので
-  既定で軌跡を多めに刻む。急ぎたい場合のみ move_steps=1 を指定する。
-  CDP が使えない場合は通常クリック → JS クリックの順にフォールバックする。
+  本物のマウスは移動中に数十個の mouseMoved を出し、人的特徴として:
+    - 点数は距離に比例（近い目標は数点、遠い目標は10点超）
+    - ease-in-out の加減速＋手ぶれ（終点ほど小さい）
+    - ときどき途中で止まる（何かを見た/迷った）
+    - 約12%の確率で「行き過ぎ→修正戻り」（人の手は真っ直ぐ止まらない）
+    - 押す直前の微小調整（settle: ±2.5px の小さな動き）
+  終端の座標を返す（クリックはそこで行う）。
   """
-  try:
-    # タブが前面でないと CDP のマウスイベントが無視されるので先に前面化する
-    ensure_focused(driver)
-    x, y = _element_center(driver, element)
-    if move_steps is None:
-      # 本物のマウスは移動中に数十個の mouseMoved を出すので、1〜2 点だと
-      # 「テレポートして押した」に見える（Bot 判定の材料）。4〜9 点上げる。
-      # 5 秒タイムアウトはアイドル後の最初の 1 回だけ起きる（9222 で実測）ため、
-      # 2 点目以降は即応答で、合計でも 0.3〜0.8 秒程度に収まる。
-      move_steps = random.randint(4, 9)
+  # 始点: 直前のカーソル位置。無ければ画面内の適当な位置から。
+  if _last_cursor["x"] is None:
+    vw = driver.execute_script("return window.innerWidth;") or 390
+    vh = driver.execute_script("return window.innerHeight;") or 844
+    sx = random.uniform(vw * 0.15, vw * 0.85)
+    sy = random.uniform(vh * 0.15, vh * 0.85)
+  else:
+    sx, sy = _last_cursor["x"], _last_cursor["y"]
 
-    # 始点: 直前のカーソル位置。無ければ画面内の適当な位置から。
-    if _last_cursor["x"] is None:
-      vw = driver.execute_script("return window.innerWidth;") or 390
-      vh = driver.execute_script("return window.innerHeight;") or 844
-      start_x = random.uniform(vw * 0.15, vw * 0.85)
-      start_y = random.uniform(vh * 0.15, vh * 0.85)
-    else:
-      start_x, start_y = _last_cursor["x"], _last_cursor["y"]
+  dx, dy = tx - sx, ty - sy
+  dist = max(1.0, (dx * dx + dy * dy) ** 0.5)
+  if steps is None:
+    # 距離に比例して点数を増やす（45pxごと＋ばらつき、4〜16点にクランプ）
+    steps = int(dist / 45) + random.randint(3, 6)
+    steps = max(4, min(16, steps))
 
-    # 制御点を始点〜終点の左右にずらし、わずかに弧を描く軌跡にする
-    dx, dy = x - start_x, y - start_y
-    dist = max(1.0, (dx * dx + dy * dy) ** 0.5)
-    # 弧の深さ。距離が近いと弧が浅くなり直線的になるので下限を厚めに取る。
-    # （同じ要素を連打するときは移動距離がほぼ 0 になるため、下限が効く）
-    bow = max(random.uniform(45, 110), random.uniform(0.15, 0.35) * dist)
+  def _one_leg(fx, fy, gx, gy, n):
+    """始点→終点を一往復分（n点）のベジェ移動で送る。"""
+    ddx, ddy = gx - fx, gy - fy
+    dd = max(1.0, (ddx * ddx + ddy * ddy) ** 0.5)
+    # 弧の深さ。距離が近いと直線になるので下限を厚めに取る
+    bow = max(random.uniform(30, 90), random.uniform(0.10, 0.30) * dd)
     side = random.choice((1, -1))
     # 進行方向に対する法線方向へ制御点をずらす
-    nx, ny = -dy / dist, dx / dist
-    c1x = start_x + dx * random.uniform(0.2, 0.4) + nx * bow * side
-    c1y = start_y + dy * random.uniform(0.2, 0.4) + ny * bow * side
-    c2x = start_x + dx * random.uniform(0.6, 0.8) + nx * bow * side * 0.5
-    c2y = start_y + dy * random.uniform(0.6, 0.8) + ny * bow * side * 0.5
-
-    for i in range(1, move_steps + 1):
-      t = i / move_steps
+    nx, ny = -ddy / dd, ddx / dd
+    c1x = fx + ddx * random.uniform(0.2, 0.4) + nx * bow * side
+    c1y = fy + ddy * random.uniform(0.2, 0.4) + ny * bow * side
+    c2x = fx + ddx * random.uniform(0.6, 0.8) + nx * bow * side * 0.5
+    c2y = fy + ddy * random.uniform(0.6, 0.8) + ny * bow * side * 0.5
+    for i in range(1, n + 1):
+      t = i / n
       # ease-in-out（動き出しと止まり際が遅い、人の手の動き）
       te = 3 * t * t - 2 * t * t * t
-      px = _bezier_point(start_x, c1x, c2x, x, te)
-      py = _bezier_point(start_y, c1y, c2y, y, te)
+      px = _bezier_point(fx, c1x, c2x, gx, te)
+      py = _bezier_point(fy, c1y, c2y, gy, te)
       # 手ぶれ（終点に近いほど小さくなるが、最後まで多少は残る）
       jitter = (0.25 + 0.75 * (1 - te)) * random.uniform(0, 3.5)
       px += random.uniform(-jitter, jitter)
@@ -220,8 +214,53 @@ def human_click(driver, element, move_steps=None):
       # 送信の待ち時間を移動間隔そのものに充てる（応答は待たない）
       _fire_mouse_move(driver, px, py, wait=gap)
       # ときどき途中で止まる（何かを見た/迷った）
-      if random.random() < 0.08:
-        time.sleep(random.uniform(0.08, 0.45))
+      if random.random() < 0.07:
+        time.sleep(random.uniform(0.06, 0.4))
+
+  # 行き過ぎ→修正戻り（遠い移動のみ・約12%）。人の手は狙いを一度通り過ぎてから直す。
+  overshoot = 0.0
+  if dist > 120 and random.random() < 0.12:
+    overshoot = random.uniform(0.04, 0.12) * dist
+
+  if overshoot > 0:
+    ox = tx + dx / dist * overshoot
+    oy = ty + dy / dist * overshoot
+    _one_leg(sx, sy, ox, oy, max(3, steps - 2))
+    time.sleep(random.uniform(0.05, 0.2))          # 通り過ぎてからの一拍
+    _one_leg(ox, oy, tx, ty, random.randint(2, 4))  # 修正戻り
+  else:
+    _one_leg(sx, sy, tx, ty, steps)
+
+  # 押す直前の微小調整（settle）。人はクリック前に tiny な動きをする。
+  if random.random() < 0.6:
+    tx += random.uniform(-2.5, 2.5)
+    ty += random.uniform(-2.5, 2.5)
+    _fire_mouse_move(driver, tx, ty, wait=random.uniform(0.03, 0.12))
+
+  _last_cursor["x"], _last_cursor["y"] = tx, ty
+  return tx, ty
+
+
+def human_click(driver, element, move_steps=None):
+  """CDP で実際のマウス操作を再現してクリックする。
+
+  直前のカーソル位置からベジェ曲線を描いて対象まで移動（_glide: 距離比例点数・
+  行き過ぎ修正・settle 付き）し、mouseMoved → mousePressed → mouseReleased を送る。
+  isTrusted:true かつ先行イベント付きになり、JS クリックの痕跡が残らない。
+
+  move_steps を明示すると _glide の点数を固定できる（通常は None＝距離応答）。
+  フォールバックは W3C element.click() のみ（isTrusted:true で軌跡だけ無い）。
+  JS click（isTrusted:false）は使わない — Clarity のセッション録画に
+  「移動なしクリック」として残るため。
+  """
+  try:
+    # タブが前面でないと CDP のマウスイベントが無視されるので先に前面化する
+    ensure_focused(driver)
+    x, y = _element_center(driver, element)
+    if move_steps is not None:
+      x, y = _glide(driver, x, y, steps=move_steps)
+    else:
+      x, y = _glide(driver, x, y)
 
     # 狙いを定める間（押す直前の一拍）
     time.sleep(random.uniform(0.08, 0.45))
@@ -234,18 +273,26 @@ def human_click(driver, element, move_steps=None):
       })
       if ev == "mousePressed":
         time.sleep(random.uniform(0.05, 0.16))  # 押してから離すまで
-    _last_cursor["x"], _last_cursor["y"] = x, y
     # 押した後の一拍（人はクリック直後すぐ次の操作をしない）
     time.sleep(random.uniform(0.1, 0.5))
     return True
   except Exception as e:
-    print(f"[human_click] CDP クリック失敗({type(e).__name__}) → 通常クリックにフォールバック")
+    print(f"[human_click] CDP クリック失敗({type(e).__name__}) → W3C クリックにフォールバック")
     try:
+      # W3C 経路は isTrusted:true（軌跡だけ無い）。JS click ではないので安全側。
       element.click()
       return True
-    except ElementClickInterceptedException:
-      driver.execute_script("arguments[0].click();", element)
-      return True
+    except Exception:
+      # overlay で寸断された場合: 中央へスクロールしてから W3C をもう一度
+      try:
+        driver.execute_script(
+          "arguments[0].scrollIntoView({block:'center', inline:'center'});", element)
+        time.sleep(random.uniform(0.2, 0.5))
+        element.click()
+        return True
+      except Exception as e2:
+        print(f"[human_click] W3C クリックも失敗: {type(e2).__name__}: {e2}")
+        return False
 
 
 def _set_clipboard_windows(text):
@@ -410,3 +457,35 @@ def human_type(driver, element, text, clear=True):
       driver.execute_script(
         "arguments[0].dispatchEvent(new Event('input',{bubbles:true}));", element)
       return True
+
+
+# --- WebElement.click() を human_click 経由にする --------------------------
+# happymail.py / pcmax_2.py には生の .click()（W3C 経路）が150箇所以上ある。
+# W3C は isTrusted:true だが、カーソルが要素中心へワープして押すだけで軌跡が
+# 無いため Clarity のセッション録画に不自然に残る。ここで patch を当てれば
+# 全呼び出し箇所が一括で軌跡付きクリックに変身する（今後のコードも自動適用）。
+#
+# 再帰ガード: human_click 内のフォールバック element.click() は元の click に
+# 戻りたいので、_in_fallback フラグで分岐する。driver は WebElement._parent から得る。
+from selenium.webdriver.remote.webelement import WebElement
+
+_orig_we_click = WebElement.click
+_in_fallback = {"on": False}
+
+
+def _humanized_we_click(self):
+    drv = getattr(self, "_parent", None)
+    if drv is None or _in_fallback["on"]:
+        return _orig_we_click(self)
+    _in_fallback["on"] = True
+    try:
+        human_click(drv, self)
+        return None  # 元の click() は None を返すので揃える
+    except Exception:
+        # 万一人ごしくなっても元の click に落ちる（無限再帰にはならない）
+        return _orig_we_click(self)
+    finally:
+        _in_fallback["on"] = False
+
+
+WebElement.click = _humanized_we_click
