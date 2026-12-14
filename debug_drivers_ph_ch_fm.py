@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 import sys
 import argparse
 import re
+from urllib.parse import urlparse
 from widget.human_input import make_driver
 
 POST_SLOTS = [(6, 30), (9, 0), (17, 0), (20, 0)]
@@ -598,6 +599,10 @@ def main_syori():
       handles = []
     print(f"タブ数:{len(handles)}")
     print("<<<<<<<ループスタート🏃‍♀️🏃‍♀️🏃‍♀️🏃‍♀️🏃‍♀️>>>>>>>>>>>>>>>>>>>>>>>>>")
+    # PCMAX 以外のタブは黙って飛ばすので、PCMAX のタブが1つも無かったときに
+    # 原因を追えるよう、飛ばしたタブの URL（ホスト＋パス）を覚えておく
+    pcmax_tab_cnt = 0
+    skipped_tab_urls = []
     for idx, handle in enumerate(handles):
       # タブが途中で閉じられて handle が無効になっていたらスキップ
       try:
@@ -608,7 +613,10 @@ def main_syori():
         print(f"⚠️ タブ {idx+1}/{len(handles)} に切り替えできません（閉じられた可能性）: {type(e_switch).__name__}: {e_switch}")
         continue
       if "pcmax" not in tab_url and "linkleweb" not in tab_url:
+        _u = urlparse(tab_url)
+        skipped_tab_urls.append(f"{_u.netloc}{_u.path}" if _u.netloc else tab_url[:40])
         continue
+      pcmax_tab_cnt += 1
       # ここで例外が出るとループの外まで抜けてドライバー全体が止まるので、
       # このタブだけ飛ばして次へ進む
       try:
@@ -904,6 +912,9 @@ def main_syori():
                 print(mail_info)
           else:
             send_flug = True
+
+    if handles and pcmax_tab_cnt == 0:
+      print(f"⚠️ PCMAX のタブが見つかりません（PCMAX 巡回なし）。タブの URL: {', '.join(skipped_tab_urls)}")
 
     # 他のポートの報告が揃っていれば、まとめた進捗報告を送る
     progress.flush(mail_info)
