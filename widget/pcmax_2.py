@@ -2922,7 +2922,6 @@ def make_footprint(name, driver, footprint_count, iikamo_count):
   import urllib.parse
   current_step = 0
   wait = WebDriverWait(driver, 10)
-  random_wait = random.uniform(2.4, 11.4)
   search_edit = {
     "y_age": [18],
     "o_age": [29,34,30, 60],
@@ -3074,7 +3073,23 @@ def make_footprint(name, driver, footprint_count, iikamo_count):
       current_step += 1  
       ft_cnt += 1
       print(f"{ft_cnt}件 {iikamo_text} {user_info}{user_age} {user_area} {footprint_now}")  
-      time.sleep(random_wait) 
+      # プロフィール滞在（1件ごとに引き直す。以前は関数冒頭で1回だけ引き、
+      # 全件同じ間隔になって機械的に見えていた）。3段階:
+      #   30% 興味なし → すぐ離れる（流して次へ。手動でも普通にある）
+      #   55% 通常     → 短く滞在
+      #   15% 興味あり → 少しスクロールして長めに読む
+      r_dwell = random.random()
+      if r_dwell < 0.30:
+        time.sleep(random.uniform(0.8, 2.5))
+      elif r_dwell < 0.85:
+        time.sleep(random.uniform(2.5, 6.0))
+      else:
+        try:
+          from widget.happymail import human_scroll
+          human_scroll(driver, random.randint(1, 2))
+        except Exception:
+          pass
+        time.sleep(random.uniform(4.0, 9.0))
     else:
       print("足跡付けのユーザーがいません")
       print(current_step)
@@ -3112,7 +3127,7 @@ def make_footprint(name, driver, footprint_count, iikamo_count):
       # driver.get(user_list_url)
       driver.back()
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(1)
+      time.sleep(random.uniform(0.5, 1.3))
       user_list = driver.find_elements(By.CLASS_NAME, 'profile_card')
       reload_cnt += 1
       if reload_cnt > 4:
@@ -3243,7 +3258,8 @@ def make_footprint_shinjin(name, driver, footprint_count=5, iikamo_count=0):
       except Exception:
         pass
       print(f"  {ft_cnt}件 {iikamo_text} {user_name}{user_age} {user_area} {footprint_now}")
-      time.sleep(random_wait)
+      # 滞在は1件ごとに引き直す（冒頭の random_wait は使い回しで機械的だった）
+      time.sleep(random.uniform(0.1, 3.4))
 
       # 検索結果ページに戻る
       if user_list_url not in driver.current_url:
@@ -3406,7 +3422,8 @@ def make_footprint_keyword(name, driver, footprint_count=5, iikamo_count=0):
       current_step += 1
       ft_cnt += 1
       print(f"{ft_cnt}件 {iikamo_text} {user_name}{user_age_text} {user_area_text} {now_str}")
-      time.sleep(random_wait)
+      # 滞在は1件ごとに引き直す（冒頭の random_wait は使い回しで機械的だった）
+      time.sleep(random.uniform(3.4, 6.4))
 
       if user_list_url not in driver.current_url:
         driver.get(user_list_url)
