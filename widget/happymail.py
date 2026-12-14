@@ -3705,7 +3705,8 @@ def check_new_mail(happy_info, driver, wait, android=False):
                 text_area = driver.find_element(By.ID, value="text-message")
                 driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", text_area)
                 # text_area.send_keys(return_foot_message)
-                driver.execute_script("document.body.click();")
+                # （旧 document.body.click() は JS クリックで isTrusted:false。
+                #  メニューを閉じるのは human_type 内の実クリック（フォーカス）が兼ねる）
                 time.sleep(0.5)
                 human_type(driver, text_area, conditions_message)
                 time.sleep(0.5)
@@ -3800,7 +3801,8 @@ def check_new_mail(happy_info, driver, wait, android=False):
           else:
             text_area = driver.find_element(By.ID, value="text-message")
             driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", text_area)
-            driver.execute_script("document.body.click();")
+            # （旧 document.body.click() は JS クリック。直後の human_click が
+            #  フォーカスとメニュー閉じを兼ねるので不要）
             time.sleep(0.5)
             human_click(driver, text_area)
             human_type(driver, text_area, fst_message.format(name=user_name))
@@ -4798,18 +4800,18 @@ def scroll_into_view_and_click(driver, element, label=""):
       return human_click(driver, element)
     if state and state.get("visible"):
       # 一部しか見えていない（祖先が fixed で画面より広い等）。
-      # 見えている範囲の中心を CDP で直接クリックする。
+      # 見えている範囲の中心を CDP でクリックする。単発 move だとワープに見えるので、
+      # _glide で直前のカーソル位置から軌跡を描いてから押す。
       x, y = state["cx"], state["cy"]
       if label:
         print(f"  {label}: 一部のみ表示 → 見えている位置({int(x)},{int(y)})を押します")
       try:
         ensure_focused(driver)
-        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-          "type": "mouseMoved", "x": x, "y": y, "button": "none"})
-        time.sleep(random.uniform(0.1, 0.3))
+        gx, gy = _glide(driver, x, y)
+        time.sleep(random.uniform(0.08, 0.3))
         for ev in ("mousePressed", "mouseReleased"):
           driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": ev, "x": x, "y": y, "button": "left", "clickCount": 1})
+            "type": ev, "x": gx, "y": gy, "button": "left", "clickCount": 1})
           if ev == "mousePressed":
             time.sleep(random.uniform(0.05, 0.14))
         time.sleep(random.uniform(0.2, 0.5))
@@ -6038,12 +6040,14 @@ def return_foot_message_roll(name, driver, wait, login_id, password, return_foot
 # human_sleep は widget/human_input.py に共通化（下の import で再公開）
 
 def human_scroll(driver, times=None):
-  """人間的なスクロール動作を模倣（本物の wheel イベント）。
+  """人間的なスクロール動作を模倣（本物の wheel イベント＋豊かなランダム性）。
 
-  window.scrollBy は scroll イベントは出るが wheel/タッチのデルタが残らないため、
-  スクロール深さを計測している側（LADX 等）には「キーボード的なスクロール」に見える。
-  CDP の Input.dispatchMouseEvent(type=mouseWheel) は実際のホイールと同じ経路を
-  通るので、40〜120px の tick に分割してランダム間隔で送る。
+  window.scrollBy は wheel/タッチのデルタが残らないため計測側に不自然に見える。
+  CDP の mouseWheel を使い、さらに:
+    - tick サイズを混在させる（微調整20-60 / 中60-150 / 時々大きなフリック200-400）
+    - スクロール量の分布も3種（短くさっと / 通常 / 長い読み）
+    - 約15%で「少し読み過ぎて少しずつ戻す」補正
+    - 各スクロール後のポーズを重み付きでばらつかせる（素早い走査〜長い読了）
   """
   if times is None:
     times = random.randint(1, 3)
@@ -6052,21 +6056,55 @@ def human_scroll(driver, times=None):
     cy = driver.execute_script("return Math.round((window.innerHeight||600)*0.6);") or 360
   except Exception:
     cx, cy = 400, 360
+
+  def _wheel(dy):
+    try:
+      driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+        "type": "mouseWheel", "x": cx, "y": cy,
+        "deltaX": 0, "deltaY": dy})
+    except Exception:
+      # wheel が届かなければ JS スクロールにフォールバック（痕跡は弱いが止まらない）
+      driver.execute_script(f"window.scrollBy(0, {dy});")
+
   for _ in range(times):
-    remaining = random.randint(150, 500)
+    # スクロール量の分布: さっと見る / 通常 / 長い読み（大きなフリック多め）
+    remaining = random.choice([
+      random.randint(80, 250),
+      random.randint(200, 500),
+      random.randint(400, 900),
+    ])
     while remaining > 0:
-      dy = min(remaining, random.randint(40, 120))
-      try:
-        driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-          "type": "mouseWheel", "x": cx, "y": cy,
-          "deltaX": 0, "deltaY": dy})
-      except Exception:
-        # wheel が届かなければ JS スクロールにフォールバック（痕跡は弱いが止まらない）
-        driver.execute_script(f"window.scrollBy(0, {dy});")
+      r = random.random()
+      if r < 0.15:
+        dy = random.randint(200, min(400, max(200, remaining)))   # 大きなフリック
+      elif r < 0.55:
+        dy = random.randint(60, 150)                              # 中ステップ
+      else:
+        dy = random.randint(20, 60)                               # 微調整（細かい感じ）
+      if remaining > 0 and dy > remaining + 100:
+        dy = max(40, remaining)  # 目標を大きく超えないように
+      _wheel(dy)
       remaining -= dy
-      time.sleep(random.uniform(0.03, 0.12))
-    # 読んでから次のスクロールまで
-    time.sleep(random.uniform(0.4, 1.2))
+      time.sleep(random.uniform(0.03, 0.14))
+    # 読み過ぎ補正: 少し下まで行ってから少しずつ戻す（約15%）
+    if random.random() < 0.15:
+      over = random.randint(40, 120)
+      _wheel(over)
+      time.sleep(random.uniform(0.3, 0.9))
+      back = over
+      while back > 0:
+        b = min(back, random.randint(20, 60))
+        _wheel(-b)
+        back -= b
+        time.sleep(random.uniform(0.04, 0.15))
+    # 読んでから次のスクロールまで（重み付き: 素早い走査が中心、時々長い読了）
+    r = random.random()
+    if r < 0.55:
+      time.sleep(random.uniform(0.3, 1.0))
+    elif r < 0.9:
+      time.sleep(random.uniform(1.0, 2.5))
+    else:
+      time.sleep(random.uniform(2.5, 5.0))
 
 
 def human_dwell(driver, interest_level="normal"):
@@ -6094,7 +6132,7 @@ def human_dwell(driver, interest_level="normal"):
 # 既存コードが happymail.human_click(...) のまま呼べるよう再公開する。
 from widget.human_input import (  # noqa: E402,F401
   _element_center, human_click, human_type, human_sleep, ensure_focused,
-  human_press_enter,
+  human_press_enter, _glide,
 )
 
 
