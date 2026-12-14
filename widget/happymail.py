@@ -1192,7 +1192,8 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             # ただし2通目以降のやり取り（こちらから返信せず通知メールを送るだけの
             # 段階）は判定しない。その先は人が中身を見て判断する。
             # AI返信(chat_ai_flug)はこちらが文章を送るため、通数に関わらず判定する。
-            skip_ng_check = (not chat_ai_flug) and send_me_length >= 2
+            # 相手から1通目のときは、こちらの送信が2件以上あっても2通目を返すので判定する
+            skip_ng_check = (not chat_ai_flug) and send_me_length >= 2 and len(received_elem) >= 2
             if skip_ng_check:
               ng = None
               print(f"  [{name}] やり取り中（{send_me_length}通送信済み）のためNGワード判定はしません")
@@ -1340,7 +1341,13 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               ("募集から送信" in all_received_text)
               or (post_title and post_title in all_received_text)
             )
-            print(f"  [DEBUG {name}] send_me_length={send_me_length} from_board={from_board} url={driver.current_url}")
+            # 通知メールを送るのは相手から2通目以降だけ。相手の1通目には2通目(second_message)を返す。
+            # こちらの送信数だけで決めると、足跡返しとマッチング返しの両方を送っていた等で
+            # 送信が2件以上あるとき、相手の最初の返信で通知していた
+            # （実例: ペーさん「一回何万ですか？」が1通目なのに通知された）。
+            partner_msg_cnt = len(received_elem)
+            first_reply = send_me_length >= 1 and partner_msg_cnt <= 1
+            print(f"  [DEBUG {name}] send_me_length={send_me_length} partner_msg_cnt={partner_msg_cnt} from_board={from_board} url={driver.current_url}")
             if send_me_length == 0:
               print(f"  [DEBUG {name}] fst_message 送信ブロックに入りました")
               send_message = fst_message.format(name=user_name)
@@ -1394,17 +1401,22 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               except Exception as e:
                 print("画像の送信に失敗しました", e)
                 print(traceback.format_exc())
-            elif send_me_length == 1:
+            elif send_me_length == 1 or first_reply:
+              if send_me_length >= 2:
+                print(f"  [{name}] {user_name} から1通目の返信（こちらは{send_me_length}通送信済み）→ 通知せず2通目を返します")
               send_message = second_message.format(name=user_name)
               # 募集経由なら second_message を送らず「やり取りしてます」記録のみ
               if from_board and post_return_message:
                 send_message = ""
-                print('やり取りしてます')
-                receive_contents = driver.find_elements(By.CLASS_NAME, value="message__block--receive")[-1]
-                receive_text = (driver.execute_script("return arguments[0].textContent;", receive_contents) or receive_contents.text or "").strip()
-                return_message = f"{name}happymail,{login_id}:{password}\n{user_name}「{receive_text}」"
-                return_list.append(return_message)
-                _count("check_more")
+                if partner_msg_cnt >= 2:
+                  print('やり取りしてます')
+                  receive_contents = driver.find_elements(By.CLASS_NAME, value="message__block--receive")[-1]
+                  receive_text = (driver.execute_script("return arguments[0].textContent;", receive_contents) or receive_contents.text or "").strip()
+                  return_message = f"{name}happymail,{login_id}:{password}\n{user_name}「{receive_text}」"
+                  return_list.append(return_message)
+                  _count("check_more")
+                else:
+                  print(f"  [{name}] 募集経由で {user_name} から1通目のため通知しません（既読のみ）")
               if send_message:
                 # 送信ボタンが画面外で空振りすることがあるため、
                 # 入力欄が空になるまで押し直す共通処理を使う。

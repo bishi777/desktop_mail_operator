@@ -349,6 +349,12 @@ def human_type(driver, element, text, clear=True):
             "arguments[0].dispatchEvent(new Event('input',{bubbles:true}));", element)
         return True
     if text:
+      # textarea の value は改行を \n に揃えるので、こちらも揃えてから貼り・比べる。
+      # API の定型文は \r\n で来ることがあり、そのまま比べると「貼れていない」と
+      # 誤判定して insertText で同じ本文をもう一度足し、本文が二重になっていた。
+      text = text.replace("\r\n", "\n").replace("\r", "\n")
+      read_value = lambda: (driver.execute_script(
+        "return arguments[0].value || '';", element) or "").replace("\r\n", "\n")
       # 本物の貼り付けシグネチャ: OSクリップボード → Ctrl+V の実 keydown/up。
       # insertText だけだと「キーイベントなし・paste イベントなし・0ms で全文出現」が
       # 毎回反復し、貼り付けの真似として不自然（keydown + input(paste) が人の形）。
@@ -361,13 +367,34 @@ def human_type(driver, element, text, clear=True):
               "windowsVirtualKeyCode": 86, "nativeVirtualKeyCode": 86,
               "modifiers": 2})  # 2 = Ctrl
           time.sleep(random.uniform(0.15, 0.4))
-          cur = driver.execute_script("return arguments[0].value || '';", element)
-          pasted = (text[:20] in cur) or (clear and cur == text)
+          # 貼り付けは反映が遅れることがあるので、少し待ちながら確かめる
+          deadline = time.time() + 1.5
+          while True:
+            cur = read_value()
+            pasted = (cur == text) if clear else (text in cur)
+            if pasted or time.time() >= deadline:
+              break
+            time.sleep(0.1)
       except Exception:
         pasted = False
       if not pasted:
-        # Ctrl+V が効かない環境は従来どおり insertText にフォールバック
-        driver.execute_cdp_cmd("Input.insertText", {"text": text})
+        # Ctrl+V が効かない環境は従来どおり insertText にフォールバック。
+        # 別の文字列（他プロセスがクリップボードを上書きした等）が貼られていることも
+        # あるので、clear のときは全選択して置き換える（後ろに足すと本文が混ざる）。
+        for _ in range(2):
+          if clear:
+            driver.execute_script(
+              "arguments[0].focus();"
+              "if (arguments[0].setSelectionRange) {"
+              "  arguments[0].setSelectionRange(0, (arguments[0].value || '').length);"
+              "}", element)
+          driver.execute_cdp_cmd("Input.insertText", {"text": text})
+          if not clear:
+            break
+          # 遅れて届いた貼り付けが後ろに付くことがあるので、もう一度だけ確かめる
+          time.sleep(0.4)
+          if read_value() == text:
+            break
       # 貼った内容をざっと確認する間
       time.sleep(random.uniform(0.3, 0.9))
     return True
