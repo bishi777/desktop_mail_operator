@@ -622,6 +622,31 @@ def _detail_exchange_info(driver):
     return None, False
 
 
+def _last_block_side(driver):
+  """スレッドの一番新しいメッセージが、こちらの送信なら "S"、相手からなら "R"。
+
+  分からないとき（メッセージが1件も無い等）は None。
+  """
+  try:
+    return driver.execute_script("""
+      const blocks = [...document.querySelectorAll('.message__block')].filter(b =>
+        b.classList.contains('message__block--send') || b.classList.contains('message__block--receive'));
+      if (!blocks.length) return null;
+      return blocks[blocks.length - 1].classList.contains('message__block--send') ? 'S' : 'R';
+    """)
+  except Exception:
+    return None
+
+
+def _send_block_count(driver):
+  """詳細ページに表示されている、こちらの送信メッセージの数（取れなければ None）。"""
+  try:
+    return driver.execute_script(
+      "return document.querySelectorAll('.message__block--send').length;")
+  except Exception:
+    return None
+
+
 def _received_texts(driver):
   """詳細ページに表示されている受信メッセージの本文を、上から順に返す。
 
@@ -1056,6 +1081,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
     return_list = []
     new_mail_cnt = 0
     loop_cnt = 0
+    opened_links = set()  # この回で開いたスレッド（古い一覧から開き直さないため）
     top_url = hm_url(driver, "mbmenu.php")
     message_list_url = hm_url(driver, "message_list.php")
     if driver.current_url != top_url:
@@ -1131,8 +1157,17 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           # SP メール一覧の <li> click は中のチェックボックスにヒットして遷移しないことが
           # あるので、子要素の <a class="dtl-btn"> の href を取得して直接遷移する
           mail_link = new_mail[new_mail_cnt].find_elements(By.CSS_SELECTOR, 'a.dtl-btn')
+          href = mail_link[0].get_attribute('href') if mail_link else None
+          # 「戻る」で一覧に戻ると、送信前の古い一覧（未読のまま）が出ることがあり、
+          # 処理したばかりのスレッドをもう一度開いて2通目を二重に送っていた
+          # （実例: なおくんへ同じ2通目が 06:54 に2回）。この回で開いたものは開かずに飛ばす。
+          if href and href in opened_links:
+            print(f"  [{name}] {user_name} はこの回で処理済みのため飛ばします")
+            new_mail_cnt += 1
+            continue
+          if href:
+            opened_links.add(href)
           if mail_link:
-            href = mail_link[0].get_attribute('href')
             if href:
               driver.get(href)
             else:
@@ -1164,6 +1199,17 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               if key not in exchange_users:
                 exchange_users.add(key)
                 print(f"  [{name}] やり取りユーザー: {user_name}（本日{len(exchange_users)}人目）")
+          # 一番新しいメッセージがこちらの送信なら、相手からの新しいメッセージは無い
+          # （古い一覧から開き直した等）。返信も通知もせずに一覧へ戻る。
+          if _last_block_side(driver) == "S":
+            print(f"  [{name}] {user_name} の最新メッセージはこちらの送信のため、返信・通知しません")
+            _back_to_mail_list(driver, wait, message_list_url)
+            new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
+            loop_cnt += 1
+            if loop_cnt >= return_check_cnt:
+              print("新着メール確認ループ回数上限に達しました")
+              break
+            continue
           send_message = driver.find_elements(By.CLASS_NAME, value="message__block--send")
           send_me_length = len(send_message)
           received_elem = driver.find_elements(By.CLASS_NAME, "message__block--receive")
@@ -4934,14 +4980,25 @@ def send_message_text(driver, wait, name, send_message, max_retry=3):
   scrollIntoView しても座標が動かず、見えている部分を狙う必要があるため。
   """
   text_area = driver.find_element(By.ID, value="text-message")
+  # 押し直す前に「実は送れていた」を見分けるため、送信前の送信メッセージ数を覚えておく
+  sent_before = _send_block_count(driver)
   # CDP で実際の打鍵のように入力する（value 直接代入は Bot 判定されるため）
   human_type(driver, text_area, send_message)
+
+  def _sent_already():
+    now_cnt = _send_block_count(driver)
+    return sent_before is not None and now_cnt is not None and now_cnt > sent_before
 
   for attempt in range(1, max_retry + 1):
     btns = driver.find_elements(By.ID, value="submitButton")
     if not btns:
       print(f"  [{name}] submitButton が見つかりません")
       return False
+    # 入力欄に本文が残っていても、スレッドに送信が増えていれば送れている。
+    # ここで押し直すと同じメッセージを二重に送ってしまう。
+    if attempt > 1 and _sent_already():
+      print(f"  [{name}] 送信メッセージが増えているので送信済みとみなします（押し直しません）")
+      return True
 
     # サイトが入力を認識していない（送信アイコンが無効のまま）なら押しても無視される
     st = _send_state(driver)
@@ -4980,6 +5037,9 @@ def send_message_text(driver, wait, name, send_message, max_retry=3):
       if st.get("loading"):
         quiet_since = None  # 送信中
         continue
+      if _sent_already():
+        print(f"  [{name}] 入力欄に本文が残っていますが、送信メッセージが増えているので送信済みとみなします")
+        return True
       # スピナーもダイアログも無く本文が残っている → クリックが効いていない
       if quiet_since is None:
         quiet_since = time.time()
