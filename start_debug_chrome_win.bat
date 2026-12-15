@@ -224,7 +224,7 @@ REM  widens the window if it is still short, so this only needs to be close.
 REM  --window-size overrides the size Chrome saved for this profile.
 REM  Not applied with an iPhone UA (the code uses the smartphone pages then).
 set "WIN_W=1140"
-set "WIN_H=800"
+set "WIN_H=700"
 
 REM Label for the log line (goto instead of if() to dodge paren issues)
 set "PROXY_LABEL=%PROXY_KEY%"
