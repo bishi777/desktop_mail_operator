@@ -4722,17 +4722,19 @@ def set_search_conditions(chara_data, driver, wait):
 
     # 地域は「居住地」の “値” （例: 東京都）を押すと選択画面が開く。
     # ラベル側(「居住地」の文字)ではなく値のリンクが入口（実機で確認）。
-    opened = driver.execute_script("""
-      // 居住地の行にある <a>（現在値が書かれたリンク）を押す
+    # リンクは JS で探すだけにして、押すのはマウスで行う（JS の click は isTrusted:false）
+    area_link = driver.execute_script("""
+      // 居住地の行にある <a>（現在値が書かれたリンク）
       for (const e of document.querySelectorAll('*')) {
         if (e.children.length) continue;
         if ((e.textContent || '').trim() !== '居住地') continue;
         const row = e.closest('li, dl, div');
         const a = row && row.querySelector('a');
-        if (a) { a.click(); return true; }
+        if (a) return a;
       }
-      return false;
+      return null;
     """)
+    opened = bool(area_link) and human_click(driver, area_link)
     if not opened:
       print("  エリア: 「居住地」の行が見つからないため設定をスキップします")
     else:
