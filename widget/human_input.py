@@ -16,6 +16,7 @@ import re
 import sys
 import glob
 import json
+import math
 import time
 import random
 import urllib.request
@@ -146,13 +147,17 @@ class HumanSelectError(Exception):
 
 
 def _element_center(driver, element):
-  """要素の中心のビューポート座標 (x, y) を返す。画面外なら中央へスクロールしてから測る。
+  """要素を押す位置のビューポート座標 (x, y) を返す。画面外ならホイールでスクロールして出す。
 
   閉じたプルダウンの <option> や表示されていない要素は位置が (0,0)・大きさ0になる。
   そこをマウスで押すと画面左上の別の要素（「戻る」やロゴ等）を押してしまう
   （2026-12-15: Select(...).select_by_visible_text が左上を押してページを移動し、
   プロフ編集・検索条件の項目が反映されなかった）。
   <option> は _DropdownOption、表示されていない要素は _NoClickPoint を投げて知らせる。
+
+  スクロールは scrollIntoView（一瞬で位置が変わり wheel イベントも出ない）を使わず、
+  human_scroll_into_view でホイールを回して行う。見えていればスクロールしない。
+  一部しか画面に出せない要素（画面より広い固定バーの中のボタン等）は、見えている部分を押す。
   """
   info = driver.execute_script(
     "const e = arguments[0], r = e.getBoundingClientRect(), s = e.closest('select');"
@@ -162,17 +167,22 @@ def _element_center(driver, element):
     raise _DropdownOption()
   if not (info.get("w") or info.get("h") or info.get("l") or info.get("t")):
     raise _NoClickPoint(info.get("tag"))
-  driver.execute_script(
-    "arguments[0].scrollIntoView({block:'center', inline:'center'});", element)
-  time.sleep(random.uniform(0.15, 0.4))
+  human_scroll_into_view(driver, element)
   rect = driver.execute_script(
-    "const r = arguments[0].getBoundingClientRect();"
-    "return {x: r.left + r.width/2, y: r.top + r.height/2, w: r.width, h: r.height};",
+    "const r = arguments[0].getBoundingClientRect(), vw = innerWidth, vh = innerHeight;"
+    "return {cx: r.left + r.width/2, cy: r.top + r.height/2, vw: vw, vh: vh,"
+    "        x1: Math.max(0, r.left), x2: Math.min(vw, r.right),"
+    "        y1: Math.max(0, r.top), y2: Math.min(vh, r.bottom)};",
     element)
-  # クリック位置を中心から少しずらす（毎回ぴったり中心は不自然）
-  x = rect["x"] + random.uniform(-rect["w"] / 6, rect["w"] / 6)
-  y = rect["y"] + random.uniform(-rect["h"] / 6, rect["h"] / 6)
-  return x, y
+  w, h = rect["x2"] - rect["x1"], rect["y2"] - rect["y1"]
+  if w > 0 and h > 0:
+    # 見えている部分の中心から少しずらす（毎回ぴったり中心は不自然）
+    x = (rect["x1"] + rect["x2"]) / 2 + random.uniform(-w / 6, w / 6)
+    y = (rect["y1"] + rect["y2"]) / 2 + random.uniform(-h / 6, h / 6)
+    return x, y
+  if 0 <= rect["cx"] < rect["vw"] and 0 <= rect["cy"] < rect["vh"]:
+    return rect["cx"], rect["cy"]  # 大きさ0の要素（位置は画面内）
+  raise _NoClickPoint("画面の外")
 
 
 # 直前のカーソル位置を覚えておく（毎回ワープせず、前の位置から動かすため）
@@ -267,6 +277,305 @@ def _glide(driver, tx, ty, steps=None):
 
   _last_cursor["x"], _last_cursor["y"] = tx, ty
   return tx, ty
+
+
+# ===== ホイールでのスクロール ================================================
+# scrollIntoView / window.scrollTo は一瞬で位置が変わり、wheel イベントも出ない
+# （セッション記録では画面がワープして見える）。人と同じようにホイールで送る。
+#   - Windows: マウスのホイール（1目盛り100px を何目盛りか回す）
+#   - Mac    : トラックパッド（細かい量が加速→減速しながら続く）
+# ホイールは直前のカーソル位置のまま回す（毎回同じ場所へカーソルを飛ばさない）。
+# その位置がスクロールしたい場所の上に無いときだけ、そこまでマウスを動かす。
+
+_WHEEL_NOTCH_PX = 100  # Windows の Chrome で1目盛り（3行）が 100px
+
+# (x, y) でホイールを回すと target（null ならページ）がスクロールするか
+_WHEEL_POINT_JS = """
+const x = arguments[0], y = arguments[1], target = arguments[2];
+if (!(x >= 0 && y >= 0 && x < innerWidth && y < innerHeight)) return false;
+let e = document.elementFromPoint(x, y);
+if (!e) return false;
+if (target && !target.contains(e)) return false;
+for (; e && e !== document.body && e !== document.documentElement; e = e.parentElement) {
+  if (e === target) return true;
+  const cs = getComputedStyle(e);
+  // 途中にスクロールできる枠があると、そちらが先に動く
+  if (/(auto|scroll|overlay)/.test(cs.overflowY) && e.scrollHeight > e.clientHeight + 1) return false;
+}
+return !target;
+"""
+
+_SCROLL_POS_JS = """
+const s = arguments[0];
+if (s) return [s.scrollLeft, s.scrollTop];
+const d = document.scrollingElement || document.documentElement;
+return [d.scrollLeft, d.scrollTop];
+"""
+
+# 要素の見え方。sc はスクロールさせる枠（null ならページ）、fixed は固定表示でスクロールしても動かない
+_VIEW_STATE_JS = """
+const e = arguments[0];
+if (!e || !e.isConnected) return null;
+const vw = innerWidth, vh = innerHeight;
+let sc = null, fixed = false;
+for (let p = e; p && p !== document.body && p !== document.documentElement; p = p.parentElement) {
+  const cs = getComputedStyle(p);
+  if (p !== e && /(auto|scroll|overlay)/.test(cs.overflowY) && p.scrollHeight > p.clientHeight + 1) { sc = p; break; }
+  if (cs.position === 'fixed') { fixed = true; break; }
+}
+const r = e.getBoundingClientRect();
+let bl = 0, bt = 0, br = vw, bb = vh;
+if (sc) {
+  const s = sc.getBoundingClientRect();
+  bl = Math.max(0, s.left); bt = Math.max(0, s.top); br = Math.min(vw, s.right); bb = Math.min(vh, s.bottom);
+}
+const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+const bh = Math.max(1, bb - bt);
+const inBand = cy >= bt + bh * 0.1 && cy <= bb - bh * 0.1 && cx >= bl + 4 && cx <= br - 4;
+let hitOk = false;
+if (cx >= 0 && cy >= 0 && cx < vw && cy < vh) {
+  const h = document.elementFromPoint(cx, cy);
+  hitOk = !!h && (h === e || e.contains(h) || h.contains(e));
+}
+const d = document.scrollingElement || document.documentElement;
+return {cx: cx, cy: cy, box: [bl, bt, br, bb], inBand: inBand, hitOk: hitOk, fixed: fixed, sc: sc,
+        pos: sc ? [sc.scrollLeft, sc.scrollTop] : [d.scrollLeft, d.scrollTop]};
+"""
+
+
+def _wheel_style():
+  """Windows はマウスのホイール、それ以外（Mac）はトラックパッドとして回す。"""
+  return "notch" if sys.platform.startswith("win") else "trackpad"
+
+
+def _cursor_drift(driver, max_px=4.0):
+  """カーソルをほんの少しだけ動かす（ホイールを回す手の小さなぶれ）。"""
+  if _last_cursor["x"] is None:
+    return
+  x = max(1.0, _last_cursor["x"] + random.uniform(-max_px, max_px))
+  y = max(1.0, _last_cursor["y"] + random.uniform(-max_px, max_px))
+  _fire_mouse_move(driver, x, y, wait=random.uniform(0.02, 0.08))
+  _last_cursor["x"], _last_cursor["y"] = x, y
+
+
+def _wheel_anchor(driver, scroller=None):
+  """ホイールを回すカーソル位置を決める。
+
+  直前のカーソル位置でスクロールできるならそのまま使う（小さく手が動くだけ）。
+  できない（画面外・別のスクロール枠の上など）ときは、本文（または枠）の上まで
+  _glide でマウスを動かしてから回す。
+  """
+  lx, ly = _last_cursor["x"], _last_cursor["y"]
+  if lx is not None and driver.execute_script(_WHEEL_POINT_JS, lx, ly, scroller):
+    # アイドル後の最初のイベントは応答が遅れることがあるので、まず小さなマウス移動を送る
+    _cursor_drift(driver, 1.5)
+    return
+  vw, vh = driver.execute_script("return [innerWidth, innerHeight];")
+  if scroller is not None:
+    l, t, r, b = driver.execute_script(
+      "const s = arguments[0].getBoundingClientRect();"
+      "return [Math.max(0, s.left), Math.max(0, s.top), Math.min(innerWidth, s.right), Math.min(innerHeight, s.bottom)];",
+      scroller)
+    l, r = l + (r - l) * 0.2, r - (r - l) * 0.2
+    t, b = t + (b - t) * 0.2, b - (b - t) * 0.2
+  else:
+    l, t, r, b = vw * 0.28, vh * 0.3, vw * 0.72, vh * 0.8
+  x, y = random.uniform(l, r), random.uniform(t, b)
+  for _ in range(8):
+    if driver.execute_script(_WHEEL_POINT_JS, x, y, scroller):
+      break
+    x, y = random.uniform(l, r), random.uniform(t, b)
+  _glide(driver, x, y)
+
+
+def _send_wheel(driver, dy, dx=0, modifiers=0):
+  driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+    "type": "mouseWheel", "x": _last_cursor["x"], "y": _last_cursor["y"],
+    "deltaX": dx, "deltaY": dy, "modifiers": modifiers})
+
+
+def _wheel_notches(driver, dy, dx):
+  """マウスのホイール: 1目盛り100pxを、1〜5目盛りずつ区切って回す。横は Shift+ホイール。"""
+  for amount, horizontal in ((dy, False), (dx, True)):
+    n = int(round(abs(amount) / _WHEEL_NOTCH_PX))
+    if n == 0 and abs(amount) >= 30:
+      n = 1
+    step = _WHEEL_NOTCH_PX if amount > 0 else -_WHEEL_NOTCH_PX
+    while n > 0:
+      k = min(n, random.choice((1, 1, 2, 2, 3, 3, 4, 5)))
+      for _ in range(k):
+        if horizontal:
+          _send_wheel(driver, 0, step, modifiers=8)  # 8 = Shift
+        else:
+          _send_wheel(driver, step)
+        time.sleep(random.uniform(0.025, 0.075))
+      n -= k
+      if n > 0:
+        time.sleep(random.uniform(0.12, 0.45))  # 指を戻してもう一度回す間
+        if random.random() < 0.25:
+          _cursor_drift(driver)
+
+
+def _wheel_swipes(driver, dy, dx):
+  """トラックパッド: 1回のスワイプで細かい量が加速→減速しながら続く。長い距離は数回に分ける。"""
+  def _part(rem):
+    if abs(rem) <= 700:
+      return rem
+    part = math.copysign(random.uniform(300, 650), rem)
+    return rem if abs(rem) - abs(part) < 80 else part
+
+  rem_y, rem_x = float(dy), float(dx)
+  while abs(rem_y) >= 1 or abs(rem_x) >= 1:
+    gy, gx = _part(rem_y), _part(rem_x)
+    n = int(max(abs(gy), abs(gx)) / 22) + random.randint(2, 6)
+    n = max(4, min(34, n))
+    weights = [((i + 1) ** 1.2) * math.exp(-3.0 * (i + 1) / n) for i in range(n)]
+    total = sum(weights)
+    sent_y = sent_x = 0
+    for i in range(n):
+      if i < n - 1:
+        ey = round(gy * weights[i] / total)
+        ex = round(gx * weights[i] / total)
+      else:  # 最後で端数を合わせる
+        ey, ex = round(gy - sent_y), round(gx - sent_x)
+        ey = ey if ey * gy > 0 else 0
+        ex = ex if ex * gx > 0 else 0
+      if ey or ex:
+        _send_wheel(driver, ey, ex)
+        sent_y += ey
+        sent_x += ex
+      time.sleep(random.uniform(0.011, 0.02))
+    rem_y -= gy
+    rem_x -= gx
+    if abs(rem_y) >= 1 or abs(rem_x) >= 1:
+      time.sleep(random.uniform(0.12, 0.5))  # 次のスワイプまで
+      if random.random() < 0.2:
+        _cursor_drift(driver)
+
+
+def human_wheel(driver, dy, dx=0, scroller=None):
+  """直前のカーソル位置でホイールを回し、およそ dy px（下が正）・dx px（右が正）スクロールする。
+
+  scroller にスクロール枠の要素を渡すと、その枠の上で回す（無ければページ）。
+  送れなかったら False（JS でのスクロールに切り替えることはしない）。
+  """
+  if abs(dy) < 1 and abs(dx) < 1:
+    return True
+  try:
+    ensure_focused(driver)
+    _wheel_anchor(driver, scroller)
+    if _wheel_style() == "notch":
+      _wheel_notches(driver, dy, dx)
+    else:
+      _wheel_swipes(driver, dy, dx)
+    return True
+  except Exception as e:
+    print(f"[human_wheel] ホイールを回せませんでした（{type(e).__name__}）")
+    return False
+
+
+def _wait_scroll_settle(driver, scroller=None, timeout=1.5):
+  """スクロールが止まるまで待ち、止まった位置 [x, y] を返す（なめらかスクロールの惰性を待つ）。"""
+  last, stable = None, 0
+  started = time.time()
+  while time.time() - started < timeout:
+    time.sleep(random.uniform(0.06, 0.1))
+    try:
+      pos = [round(v) for v in driver.execute_script(_SCROLL_POS_JS, scroller)]
+    except Exception:
+      return last
+    if pos == last:
+      stable += 1
+      if stable >= 2:
+        return pos
+    else:
+      stable = 0
+    last = pos
+  return last
+
+
+def human_scroll_into_view(driver, element, _depth=0):
+  """要素が画面の押しやすい位置に見えるまで、ホイールでスクロールする。
+
+  もう見えていれば何もしない（人は見えている物のためにスクロールしない）。
+  見えていなければ、画面の上から 30〜60% あたりに来るまで回す（ページの端で
+  止まったらそこまで）。スクロール枠の中の要素は、先に枠を画面に出してから枠の上で回す。
+  固定表示の要素はスクロールしても動かないので回さない。
+  戻り値: 要素がマウスで押せる位置に見えていれば True。
+  """
+  frac_y = random.uniform(0.3, 0.6)
+  frac_x = random.uniform(0.4, 0.6)
+  stuck = 0
+  nudged = False
+  scrolled = False
+  outer_done = False
+  for _ in range(14):
+    st = driver.execute_script(_VIEW_STATE_JS, element)
+    if not st:
+      return False
+    if st["inBand"] and st["hitOk"]:
+      break
+    if st["fixed"]:
+      return bool(st["hitOk"])
+    sc = st.get("sc")
+    if sc is not None and not outer_done and _depth < 3:
+      outer_done = True
+      human_scroll_into_view(driver, sc, _depth + 1)  # 先に枠そのものを画面に出す
+      continue
+    bl, bt, br, bb = st["box"]
+    dy = st["cy"] - (bt + (bb - bt) * frac_y)
+    dx = 0
+    if st["cx"] < bl + 4 or st["cx"] > br - 4:
+      dx = st["cx"] - (bl + (br - bl) * frac_x)
+    if st["inBand"] and not st["hitOk"]:
+      # 見える範囲にあるのに、固定ヘッダ等に隠れている。一度だけ少しずらしてみる
+      if nudged:
+        break
+      nudged = True
+      amount = random.uniform(90, 160)
+      dy = -amount if st["cy"] < (bt + bb) / 2 else amount
+      dx = 0
+    if not human_wheel(driver, dy, dx, scroller=sc):
+      break
+    scrolled = True
+    after = _wait_scroll_settle(driver, sc)
+    moved = driver.execute_script(
+      "const r = arguments[0].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2];",
+      element) if after is not None else None
+    if (after is None or after == [round(v) for v in st["pos"]]
+        or (moved and abs(moved[0] - st["cx"]) < 1 and abs(moved[1] - st["cy"]) < 1)):
+      stuck += 1  # ページの端・スクロールできない場所・スクロールしても動かない要素（sticky 等）
+      if stuck >= 2:
+        break
+    else:
+      stuck = 0
+  if scrolled:
+    time.sleep(random.uniform(0.15, 0.4))  # スクロールしてから目で探す間
+  st = driver.execute_script(_VIEW_STATE_JS, element)
+  return bool(st and st["hitOk"])
+
+
+def human_scroll_to_bottom(driver, max_rounds=30):
+  """ページの一番下までホイールでスクロールする（一覧の続きを読み込ませる用）。着いたら True。"""
+  stuck = 0
+  for _ in range(max_rounds):
+    y, ch, sh = driver.execute_script(
+      "const d = document.scrollingElement || document.documentElement;"
+      "return [d.scrollTop, d.clientHeight, d.scrollHeight];")
+    left = sh - (y + ch)
+    if left <= 4:
+      return True
+    step = min(left + random.uniform(60, 220), random.uniform(600, 1500))
+    if not human_wheel(driver, step):
+      return False
+    after = _wait_scroll_settle(driver)
+    if after is None or abs(after[1] - y) < 1:
+      stuck += 1
+      if stuck >= 2:
+        return False
+    else:
+      stuck = 0
+  return False
 
 
 def _mouse_click(driver, element, move_steps=None):
