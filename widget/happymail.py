@@ -209,26 +209,54 @@ def _pc_menu_click_target(a):
   return items[0] if items else a
 
 
-def go_home(driver, wait):
-  """トップ（マイメニュー）へ戻る。SP はロゴ、PC は左メニューの「ホーム」を押す。"""
-  try:
-    if is_pc_mode(driver):
-      links = [_pc_menu_click_target(a)
-               for a in driver.find_elements(By.CSS_SELECTOR, ".pc_left_bar .ds_top_menu_list a")
-               if (a.text or "").strip().startswith("ホーム")]
-    else:
-      logo = driver.find_elements(By.CLASS_NAME, value="ds_logo")
-      links = logo[0].find_elements(By.TAG_NAME, value="a") if logo else []
-    if links:
-      human_click(driver, links[0])
-      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-      if "mbmenu.php" in driver.current_url:
+def _wait_until_url(driver, cond, timeout=8.0):
+  """クリックしてからページが移るまで待つ。cond(url) が True になれば True。
+
+  クリック直後は前のページの readyState が 'complete' のままなので、
+  それだけで判定すると移動が少し遅いだけで「移れなかった」と誤判定する。
+  """
+  end = time.time() + timeout
+  while True:
+    try:
+      if cond(driver.current_url):
         return True
+    except Exception:
+      pass
+    if time.time() >= end:
+      return False
+    time.sleep(0.25)
+
+
+def go_home(driver, wait):
+  """トップ（マイメニュー）へ戻る。SP はロゴ、PC は左メニューの「ホーム」を押す。
+
+  戻れたら True。押せなかったときに URL を直接開くことはしない（アドレス欄に
+  URL を打ち込む移動は Referer が無く、人の操作に見えないため）。
+  """
+  def _links():
+    if is_pc_mode(driver):
+      return [_pc_menu_click_target(a)
+              for a in driver.find_elements(By.CSS_SELECTOR, ".pc_left_bar .ds_top_menu_list a")
+              if (a.text or "").strip().startswith("ホーム")]
+    logo = driver.find_elements(By.CLASS_NAME, value="ds_logo")
+    return logo[0].find_elements(By.TAG_NAME, value="a") if logo else []
+
+  try:
+    for attempt in range(2):  # 空振りすることがあるので1回だけ押し直す
+      links = _links()
+      if not links:
+        break
+      clicked = human_click(driver, links[0])
+      arrived = clicked and _wait_until_url(driver, lambda u: "mbmenu.php" in u)
+      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+      if arrived:
+        time.sleep(random.uniform(0.4, 1.0))
+        return True
+      time.sleep(random.uniform(0.8, 1.6))
   except Exception as e:
-    print(f"トップへ戻るクリックに失敗（直接移動します）: {type(e).__name__}: {e}")
-  driver.get(hm_url(driver, "mbmenu.php"))
-  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-  return True
+    print(f"トップへ戻るクリックに失敗: {type(e).__name__}: {e}")
+  print("トップへクリックで戻れませんでした（URL を直接開くことはしません）")
+  return False
 
 
 def _pc_right_link(driver, href_part):
@@ -265,7 +293,6 @@ def register_mityaiya(driver, wait, name=""):
       plus_icon = plus_icon_parent[0].find_elements(By.CLASS_NAME, value="icon-message_plus")
       if not plus_icon:
         return False
-      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", plus_icon[0])
       human_click(driver, plus_icon[0])
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(2)
@@ -278,7 +305,6 @@ def register_mityaiya(driver, wait, name=""):
       if not mityaiya:
         return False
       print(f"  [{name}] みちゃいや登録")
-      driver.execute_script("arguments[0].scrollIntoView({block:'center'});", mityaiya)
       human_click(driver, mityaiya)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(2)
@@ -749,12 +775,14 @@ def close_open_modal(driver, wait=None):
     return False
 
 
-def _nav_item_click_pc(nav_name, driver, wait):
+def _nav_item_click_pc(nav_name, driver, wait, check_new=True):
   """PC 版の左メニュー(.pc_left_bar)で nav_name の項目へ移動する。
 
   戻り値は nav_item_click と同じ（True / False / "新着メールなし"）。
   新着メッセージは「メッセージ」項目の赤丸(.ds_top_menu_red_circle)で判定する。
   赤丸はサーバーが最初から HTML に入れている（2026-12-05 に生 HTML で確認）。
+  check_new=False なら赤丸を見ずに移動する（処理後に一覧へ戻るとき用）。
+  クリックで移動できなかったときは False（URL を直接開くことはしない）。
   """
   label = _PC_NAV_ALIASES.get(nav_name, nav_name)
 
@@ -772,42 +800,36 @@ def _nav_item_click_pc(nav_name, driver, wait):
 
   link = _find()
   if link is None:
-    driver.get(hm_url(driver, "mbmenu.php"))
-    wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-    time.sleep(2)
-    link = _find()
-    if link is None:
-      print(f"左メニューの「{label}」が見つかりません")
-      return False
-  if nav_name == "メッセージ":
+    print(f"左メニューの「{label}」が見つかりません（このページには左メニューがありません）")
+    return False
+  if nav_name == "メッセージ" and check_new:
     if not link.find_elements(By.CLASS_NAME, value="ds_top_menu_red_circle"):
       return "新着メールなし"
   target_href = link.get_attribute("href") or ""
-  target_path = target_href.split("://", 1)[-1].split("?", 1)[0]
-  arrived = lambda: target_path and target_path.split("/", 1)[-1] in driver.current_url
-  human_click(driver, _pc_menu_click_target(link))
-  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-  time.sleep(2)
-  if not arrived():
-    # クリックが空振りすることがあるので1回だけ押し直し、だめなら直接移動する
+  target_path = target_href.split("://", 1)[-1].split("?", 1)[0].split("/", 1)[-1]
+  at_target = lambda u: bool(target_path) and target_path in u
+
+  def _click_and_wait(lnk):
+    clicked = human_click(driver, _pc_menu_click_target(lnk))
+    ok = clicked and _wait_until_url(driver, at_target)
+    wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+    time.sleep(random.uniform(1.4, 2.6))
+    return ok
+
+  if not _click_and_wait(link):
+    # クリックが空振りすることがあるので1回だけ押し直す
     print(f"{label}へ遷移できていないため再クリックします")
     link = _find()
-    if link is not None:
-      human_click(driver, _pc_menu_click_target(link))
-      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-      time.sleep(2)
-    if not arrived() and target_href:
-      print(f"{label}へクリックで遷移できないため直接移動します")
-      driver.get(target_href)
-      wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-      time.sleep(1.5)
+    if link is None or not _click_and_wait(link):
+      print(f"{label}へクリックで移動できませんでした（URL を直接開くことはしません）")
+      return False
   return True
 
 
-def nav_item_click(nav_name, driver, wait):
+def nav_item_click(nav_name, driver, wait, check_new=True):
   catch_warning_screen(driver)
   if is_pc_mode(driver):
-    return _nav_item_click_pc(nav_name, driver, wait)
+    return _nav_item_click_pc(nav_name, driver, wait, check_new=check_new)
   nav_list = driver.find_elements(By.ID, value='ds_nav')
   if not len(nav_list):
     driver.get("https://happymail.co.jp/sp/app/html/mbmenu.php")
@@ -827,8 +849,8 @@ def nav_item_click(nav_name, driver, wait):
         # time.sleep(2) 
         # break
         new_message = nav.find_elements(By.CLASS_NAME, value="ds_red_circle")
-        if not len(new_message):
-          return "新着メールなし"   
+        if check_new and not len(new_message):
+          return "新着メールなし"
       nav_link = nav.find_elements(By.TAG_NAME, value="a")
       target_href = nav_link[0].get_attribute("href") or ""
       before_url = driver.current_url
@@ -1082,16 +1104,11 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
     new_mail_cnt = 0
     loop_cnt = 0
     opened_links = set()  # この回で開いたスレッド（古い一覧から開き直さないため）
-    top_url = hm_url(driver, "mbmenu.php")
-    message_list_url = hm_url(driver, "message_list.php")
-    if driver.current_url != top_url:
-      driver.get(top_url)
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(0.7)
-    else:
-      driver.refresh()
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(0.7)
+    # 毎回「トップ → メッセージ」の同じ順路にしない。左メニューはどのページにもあるので、
+    # 今のページからそのまま「メッセージ」へ行くこともある（URL を直接開く移動はしない）。
+    if "mbmenu.php" not in driver.current_url and random.random() < 0.4:
+      go_home(driver, wait)
+      time.sleep(random.uniform(0.7, 2.0))
 
     ban_flug = catch_warning_screen(driver)
     if isinstance(ban_flug, str) and "利用できません" in ban_flug:
@@ -1099,6 +1116,9 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
     new_message_flug = nav_item_click("メッセージ", driver, wait)
     # print(f"新着メールフラグ: {new_message_flug}")
     if new_message_flug == "新着メールなし":
+      return
+    if not new_message_flug:
+      print(f"  [{name}] メッセージ一覧に移動できないため、メールチェックをやめます")
       return
     else:  
     # 新着があった
@@ -1154,8 +1174,8 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           #   print("年齢が10代〜20代のユーザー 定型分送信")
           #   chat_ai_flug = False
           chat_ai_flug = False
-          # SP メール一覧の <li> click は中のチェックボックスにヒットして遷移しないことが
-          # あるので、子要素の <a class="dtl-btn"> の href を取得して直接遷移する
+          # <li> を押すと中のチェックボックスに当たって遷移しないことがあるので、
+          # 子要素の <a class="dtl-btn">（PC 版は行全体を覆うリンク）をマウスで押す
           mail_link = new_mail[new_mail_cnt].find_elements(By.CSS_SELECTOR, 'a.dtl-btn')
           href = mail_link[0].get_attribute('href') if mail_link else None
           # 「戻る」で一覧に戻ると、送信前の古い一覧（未読のまま）が出ることがあり、
@@ -1167,15 +1187,21 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
             continue
           if href:
             opened_links.add(href)
-          if mail_link:
-            if href:
-              driver.get(href)
-            else:
-              mail_link[0].click()
-          else:
-            new_mail[new_mail_cnt].click()
+          clicked = human_click(driver, mail_link[0] if mail_link else new_mail[new_mail_cnt])
+          opened = clicked and _wait_until_url(driver, lambda u: "message_detail" in u, timeout=10)
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
           time.sleep(2)
+          if not opened:
+            # URL を直接開くことはしない。一覧に居れば次のメールへ、居なければやめる
+            print(f"  [{name}] {user_name} のスレッドをクリックで開けませんでした")
+            if "message_list" not in driver.current_url:
+              break
+            new_mail_cnt += 1
+            loop_cnt += 1
+            if loop_cnt >= return_check_cnt:
+              print("新着メール確認ループ回数上限に達しました")
+              break
+            continue
           catch_warning_screen(driver)
           # 人間のようにスレッドを読む（開いて→メッセージをスクロールして→返信）。
           # 開封即送信は不自然なので、処理前に一度スクロール＋滞在する。
@@ -1203,7 +1229,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           # （古い一覧から開き直した等）。返信も通知もせずに一覧へ戻る。
           if _last_block_side(driver) == "S":
             print(f"  [{name}] {user_name} の最新メッセージはこちらの送信のため、返信・通知しません")
-            _back_to_mail_list(driver, wait, message_list_url)
+            _back_to_mail_list(driver, wait)
             new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
             loop_cnt += 1
             if loop_cnt >= return_check_cnt:
@@ -1251,7 +1277,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               return_list.append(
                 f"{name}happymail,{login_id}:{password}\n{user_name}\n"
                 f"【NGワード「{ng}」のため返信せず既読のみ】\n{received_message}")
-              _back_to_mail_list(driver, wait, message_list_url)
+              _back_to_mail_list(driver, wait)
               new_mail = driver.find_elements(By.CLASS_NAME, value="ds_message_list_mini")
               new_mail_cnt += 1
               loop_cnt += 1
@@ -1349,7 +1375,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
               register_mityaiya(driver, wait, name)
               _notify_replies_arrived_while_open(
                 driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-              _back_to_mail_list(driver, wait, message_list_url)
+              _back_to_mail_list(driver, wait)
               new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
               continue
           if len(send_message):
@@ -1583,7 +1609,7 @@ def multidrivers_checkmail(name, driver, wait, login_id, password, return_foot_m
           # 未読一覧に出てこなくなるので、一覧に戻る前にここで通知に回す
           _notify_replies_arrived_while_open(
             driver, received_texts_at_open, name, login_id, password, user_name, return_list)
-          _back_to_mail_list(driver, wait, message_list_url)
+          _back_to_mail_list(driver, wait)
           new_mail = driver.find_elements(By.CLASS_NAME, value="happy_blue_10")
           print(777)
           print(f"新着メール数{len(new_mail)}")
@@ -2080,13 +2106,9 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
   user_icon = 0
   limit_flug = False
   send_user_list = []
-  # 1件送ったあとに戻る一覧。PC 版は ?tab=2 で「マッチング」タブが開く
-  # （サイトの JS がマッチング後の案内で使っている URL）。tab 無しだと
-  # 「相手から」タブで開くため、マッチングしていない相手の行を読んでしまう。
-  if is_pc_mode(driver):
-    matching_list_url = hm_url(driver, "type_list.php?tab=2")
-  else:
-    matching_list_url = hm_url(driver, "type_list.php")
+  # 1件送ったあとは _back_to_matching_list で一覧へ戻る（「戻る」か、左メニューの
+  # 「タイプ」→「マッチング」タブ。タブを押さないと「相手から」タブのままになり、
+  # マッチングしていない相手の行を読んでしまう）。
   # #  タイプをクリック
   # nav_flug = nav_item_click("タイプ", driver, wait)
   # if not nav_flug:
@@ -2138,13 +2160,12 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
       else:
         # print(len(matching_users))
         # print(user_icon)
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
         time.sleep(3)
         matching_users = active.find_elements(By.CLASS_NAME, value="type_list_outer")
         if user_icon <= len(matching_users):
-          driver.get(matching_list_url)
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(wait_time)
+          # 候補切れ。以前はここで一覧を URL で開き直していたが、すぐ抜けるので開き直さない
+          time.sleep(random.uniform(1.0, 2.5))
           catch_warning_screen(driver)
           return return_matching_counted, limit_flug, send_user_list
         name_field = matching_users[user_icon].find_element(By.CLASS_NAME, value="ds_like_list_name")
@@ -2162,7 +2183,6 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
         user_name = name_field.text
     # マッチングユーザーをクリック
     message_button = matching_users[user_icon].find_element(By.CLASS_NAME, value="message_button")
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", message_button)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(0.5)
     human_click(driver, message_button)
@@ -2184,7 +2204,7 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
       # 自己紹介文に業者、通報が含まれているかチェック
       else:
         contains_violations = prof_text[0]
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", contains_violations)
+        human_scroll_into_view(driver, contains_violations)  # 自己紹介を読む（ホイールで）
         self_introduction_text = contains_violations.text.replace(" ", "").replace("\n", "")
         ngword_list = ["通報", "業者", "金銭", "条件"]
         if any(ngword in self_introduction_text for ngword in ngword_list):
@@ -2219,7 +2239,6 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
             human_click(driver, other_icon)
             time.sleep(0.5)
             submit = driver.find_element(By.CLASS_NAME, value="input__form__action__button__pink")
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", submit)
             human_click(driver, submit)
             wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
             time.sleep(0.5)
@@ -2264,10 +2283,10 @@ def return_matching(name, wait, wait_time, driver, user_name_list, duplication_u
         print("マッチング上限に達しました")
         limit_flug = True
         return return_matching_counted, limit_flug, send_user_list
-      _back_to_matching_list(driver, wait, matching_list_url)
+      _back_to_matching_list(driver, wait)
     else:
       user_name_list.append(user_name) 
-      _back_to_matching_list(driver, wait, matching_list_url)
+      _back_to_matching_list(driver, wait)
     catch_warning_screen(driver)
   user_icon = 0
   return return_matching_counted, limit_flug, send_user_list
@@ -2304,11 +2323,11 @@ def _wait_type_sent_on_list(driver, row, timeout=6.0):
   return (True, None) if sent else (None, None)
 
 
-def _back_to_mail_list(driver, wait, message_list_url):
-  """メールチェックの処理後、未読一覧へ戻る。
+def _back_to_mail_list(driver, wait):
+  """メールチェックの処理後、一覧へ戻る。
 
-  毎回 driver.get() だと遷移履歴が一直線になるので、半分の確率でブラウザの
-  「戻る」を使う。戻れたら次のメールを開く前にリストを読む（スクロール＋待機）。
+  半分の確率でブラウザの「戻る」、それ以外は左メニューの「メッセージ」を押す
+  （URL を直接開く移動はしない）。戻れたら次のメールを開く前にリストを読む。
   """
   if random.random() < 0.5:
     try:
@@ -2321,13 +2340,28 @@ def _back_to_mail_list(driver, wait, message_list_url):
         return
     except Exception:
       pass
-  driver.get(message_list_url)
+  if nav_item_click("メッセージ", driver, wait, check_new=False):
+    time.sleep(random.uniform(0.3, 1.5))
+
+
+def _open_matching_list(driver, wait):
+  """左メニューの「タイプ」→「マッチング」タブを押してマッチング一覧を開く。開けたら True。"""
+  if not nav_item_click("タイプ", driver, wait):
+    return False
+  close_open_modal(driver, wait)
+  tabs = driver.find_elements(By.CLASS_NAME, value="ds_common_tab_item")
+  if len(tabs) < 3:
+    print("マッチングタブが見つかりません")
+    return False
+  human_click(driver, tabs[2])
   wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-  time.sleep(random.uniform(1.5, 3.5))
+  time.sleep(random.uniform(0.6, 1.6))
+  return True
 
 
-def _back_to_matching_list(driver, wait, matching_list_url):
-  """マッチング返しの処理後、一覧へ戻る。半分の確率でブラウザの「戻る」。"""
+def _back_to_matching_list(driver, wait):
+  """マッチング返しの処理後、一覧へ戻る。半分の確率でブラウザの「戻る」、
+  それ以外は左メニューの「タイプ」→「マッチング」タブ（URL を直接開く移動はしない）。"""
   if random.random() < 0.5:
     try:
       driver.back()
@@ -2337,17 +2371,16 @@ def _back_to_matching_list(driver, wait, matching_list_url):
         return
     except Exception:
       pass
-  driver.get(matching_list_url)
-  wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-  time.sleep(random.uniform(1.2, 3.0))
+  if _open_matching_list(driver, wait):
+    time.sleep(random.uniform(0.6, 1.8))
 
 
 def _type_list_pause(driver, wait):
   """タイプ返し送信後、一拍おいてタイプリストへ戻る。
 
-  送信 → 即 driver.get() で次へ進むと「滞在ゼロ・毎回同じ遷移」の機械パターンに
- なる。45% の確率で一度現在のページをスクロール（リストを読んでいる形）してから
- 移動し、遷移後の待機もばらつかせる。
+  送信 → 即次へ進むと「滞在ゼロ・毎回同じ遷移」の機械パターンになる。
+  45% の確率で一度現在のページをスクロール（リストを読んでいる形）してから
+  左メニューの「タイプ」を押して戻り、遷移後の待機もばらつかせる。
   """
   if random.random() < 0.45:
     try:
@@ -2355,9 +2388,56 @@ def _type_list_pause(driver, wait):
     except Exception:
       pass
     time.sleep(random.uniform(0.8, 2.5))
-  driver.get(hm_url(driver, "type_list.php"))
+  nav_item_click("タイプ", driver, wait)
+  time.sleep(random.uniform(0.2, 1.0))
+
+
+def _open_ashiato(driver, wait, pause=None):
+  """マイページ → 足あと をクリックして足あと一覧を開く。開けたら True。
+
+  左メニューに「足あと」は無い（2026-12-15 に 9222 で確認）。マイページの
+  「足あと」(.icon-ico_footprint) から入る。URL を直接開くことはしない。
+  """
+  if is_pc_mode(driver):
+    if not _nav_item_click_pc("マイページ", driver, wait):
+      return False
+  else:
+    nav_list = driver.find_elements(By.ID, value='ds_nav')
+    if not len(nav_list):
+      return False
+    human_click(driver, nav_list[0].find_element(By.LINK_TEXT, "マイページ"))
+    wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+  time.sleep(pause if pause is not None else random.uniform(0.8, 2.0))
+  icon = driver.find_elements(By.CLASS_NAME, value="icon-ico_footprint")
+  if not icon:
+    print("マイページに「足あと」が見つかりません")
+    return False
+  opened = human_click(driver, icon[0]) and _wait_until_url(driver, lambda u: "ashiato" in u)
   wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-  time.sleep(random.uniform(0.6, 2.2))
+  time.sleep(random.uniform(2.0, 3.5))
+  if not opened:
+    print("足あと一覧にクリックで移動できませんでした（URL を直接開くことはしません）")
+    return False
+  return True
+
+
+def _back_to_ashiato(driver, wait):
+  """足跡返しで相手のページを開いたあと、足あと一覧へ戻る。戻れたら True。
+
+  半分の確率でブラウザの「戻る」（メッセージ画面からだと2回押すことがある）、
+  それ以外や戻れなかったときはマイページ → 足あと を押す。
+  """
+  if random.random() < 0.5:
+    for _ in range(2):
+      try:
+        driver.back()
+        wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+        time.sleep(random.uniform(0.5, 1.2))
+      except Exception:
+        break
+      if "ashiato" in driver.current_url:
+        return True
+  return _open_ashiato(driver, wait)
 
 
 def return_type(name, wait, wait_time, driver, user_name_list, duplication_user, fst_message, return_foot_img, type_cnt, age_pattern=None):
@@ -2372,8 +2452,9 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
   row_cls = "type_list_outer" if is_pc_mode(driver) else "ds_user_post_link_item_r"
   #  タイプをクリック
   nav_flug = nav_item_click("タイプ", driver, wait)
-  # if not nav_flug:
-  #   return
+  if not nav_flug:
+    print("タイプ一覧に移動できないため、タイプ返しをやめます")
+    return return_type_counted
   # 「相手から」をクリック
   close_open_modal(driver, wait)
   tabs = driver.find_elements(By.CLASS_NAME, value="ds_common_tab_item")
@@ -2391,7 +2472,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
     
     if len(type_users) <= user_icon_type: 
       # print("ページの最後までスクロール")
-      driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+      human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(1)
       under_scroll_count += 1
@@ -2437,7 +2518,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
       mail_icon = name_field.find_elements(By.TAG_NAME, value="img")
       if user_icon_type % 8 == 0:
         # ページの最後までスクロール
-        driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+        human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(0.5)
         type_users = type_list.find_elements(By.CLASS_NAME, value=row_cls)
@@ -2464,7 +2545,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
       user_icon_type += 1
       continue
     # タイプユーザーをクリック
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", type_users[user_icon_type])
+    human_scroll_into_view(driver, type_users[user_icon_type])
     if duplication_user:
       if len(type_users) <= user_icon_type + 1:
         print("重複スキップ先のユーザーが居ないためタイプ返しを終了します")
@@ -2590,16 +2671,18 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
     try:
       print(f"マッチングリストチェック...")
       matching_counted, matching_limit_flug, send_users= return_matching(name, wait, wait_time, driver, user_name_list, duplication_user, fst_message, image_path, matching_cnt, matching_daily_limit, oneday_total_match, send_cnt)     
-    except Exception as e:   
+    except Exception as e:
       print("マッチング返しエラー")
       print(traceback.format_exc())
-      driver.get(hm_url(driver, "mbmenu.php"))
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+      close_open_modal(driver, wait)
+      go_home(driver, wait)
       time.sleep(wait_time)
-    finally:
-      driver.get(hm_url(driver, "mbmenu.php"))
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
+    else:
+      # 次の足跡返しは左メニューの「マイページ」から入るので、毎回トップを経由しない
+      if random.random() < 0.4:
+        close_open_modal(driver, wait)
+        go_home(driver, wait)
+        time.sleep(wait_time)
   if send_cnt == matching_counted:
     # 以前は matching_counted を int で返していたが、呼び出し元は [0][1][2] で
     # 件数を読むので落ちる上、タイプ返しの件数が消えて進捗報告に載らなかった
@@ -2619,26 +2702,11 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
         print(f"{name}：警告画面が出ている可能性があります")
         print(warning_pop)
         return
-      # マイページをクリック（SP は下部メニュー #ds_nav、PC は左メニュー）
-      if is_pc_mode(driver):
-        if not _nav_item_click_pc("マイページ", driver, wait):
-          print(f"{name}: マイページに移動できません。警告画面が出ている可能性があります。")
-          return
-      else:
-        nav_list = driver.find_elements(By.ID, value='ds_nav')
-        if not len(nav_list):
-          print(f"{name}: 警告画面が出ている可能性があります。")
-          return
-        mypage = nav_list[0].find_element(By.LINK_TEXT, "マイページ")
-        mypage.click()
-        wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(wait_time)
-      # 足あとをクリック
-      return_footpoint = driver.find_element(By.CLASS_NAME, value="icon-ico_footprint")
-      human_click(driver, return_footpoint)
-      # return_footpoint.click()
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-      time.sleep(3)
+      # マイページ → 足あと をクリック（SP は下部メニュー #ds_nav、PC は左メニュー）
+      close_open_modal(driver, wait)
+      if not _open_ashiato(driver, wait, pause=wait_time):
+        print(f"{name}: 足あと一覧に移動できません。警告画面が出ている可能性があります。")
+        return
       catch_warning_screen(driver)
       while return_foot_cnt >= return_cnt + 1:
         # print("足跡返しループ")
@@ -2690,7 +2758,7 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
             send_skip_cnt += 1
             if len(f_user) <= user_icon:
               # ページの最後までスクロール
-              driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+              human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
               wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
               time.sleep(0.7)
               f_user = driver.find_elements(By.CLASS_NAME, value="ds_post_head_main_info")
@@ -2721,7 +2789,7 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
                   print("送れないユーザーが20回続きました")
                   return return_cnt
         # 足跡ユーザーをクリック
-        driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", f_user[user_icon])
+        human_scroll_into_view(driver, f_user[user_icon])
         time.sleep(0.1)
         # 年齢チェック
 
@@ -2732,7 +2800,7 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
           user_icon += 1
           if len(f_user) <= user_icon:
             # ページの最後までスクロール
-            driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
             wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
             time.sleep(0.7)
             f_user = driver.find_elements(By.CLASS_NAME, value="ds_post_head_main_info")
@@ -2769,7 +2837,7 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
         # 自己紹介文に業者、通報が含まれているかチェック
         if len(driver.find_elements(By.CLASS_NAME, value="translate_body")):
           contains_violations = driver.find_element(By.CLASS_NAME, value="translate_body")
-          driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", contains_violations)
+          human_scroll_into_view(driver, contains_violations)  # 自己紹介を読む（ホイールで）
           self_introduction_text = contains_violations.text.replace(" ", "").replace("\n", "")
           ngword_list = ["通報", "業者", "金銭", "条件"]
           if any(ngword in self_introduction_text for ngword in ngword_list):
@@ -2902,24 +2970,17 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
             print("足跡返し　送信上限に達しました")
             returnfoot_limit_flug = True
             return [matching_counted, type_counted, return_cnt, matching_limit_flug, returnfoot_limit_flug]
-          # 一覧へ戻る。毎回 driver.get() だと遷移履歴が一直線になるので、
-          # 半分の確率でブラウザの「戻る」を使う（人の動きに寄せる）。
-          if random.random() < 0.5:
-            try:
-              driver.back()
-              wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-            except Exception:
-              driver.get(hm_url(driver, "ashiato.php"))
-              wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          else:
-            driver.get(hm_url(driver, "ashiato.php"))
-            wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+          # 足あと一覧へ戻る（ブラウザの「戻る」か、マイページ → 足あと。URL は直接開かない）
+          if not _back_to_ashiato(driver, wait):
+            print(f"{name}: 足あと一覧に戻れないため足跡返しを終了します")
+            return [matching_counted, type_counted, return_cnt, matching_limit_flug, returnfoot_limit_flug]
           time.sleep(random.uniform(1.2, 3.0))
         else:
           user_name_list.append(user_name)
-          driver.get(hm_url(driver, "ashiato.php"))
-          wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-          time.sleep(1.5)
+          if not _back_to_ashiato(driver, wait):
+            print(f"{name}: 足あと一覧に戻れないため足跡返しを終了します")
+            return [matching_counted, type_counted, return_cnt, matching_limit_flug, returnfoot_limit_flug]
+          time.sleep(random.uniform(0.8, 2.0))
           if not is_pc_mode(driver):
             # TOPに戻る（SP 版の従来の動き）。
             # PC 版では戻らない: トップには足あと一覧が無いので、次の周で
@@ -2988,10 +3049,12 @@ def set_mutidriver_make_footprints(driver,wait):
   
 def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, type_cnt):
   pc = is_pc_mode(driver)
-  if driver.current_url != hm_url(driver, "mbmenu.php"):
-    driver.get(hm_url(driver, "mbmenu.php"))
-    wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
-    time.sleep(0.5)
+  # 毎回トップを経由しない（左メニューの「プロフ一覧検索」はどのページにもある）。
+  # URL を直接開く移動はしない。
+  if "mbmenu.php" not in driver.current_url and random.random() < 0.4:
+    close_open_modal(driver, wait)
+    go_home(driver, wait)
+    time.sleep(random.uniform(0.5, 1.5))
   # 足跡と足跡の待機時間の範囲。実際の値は足跡1件ごとに引き直す（下の for ループ内）
   wait_min, wait_max = 0.25, 1.77
   wait_time = random.uniform(wait_min, wait_max)
@@ -3008,8 +3071,9 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
   footprinted_names = []
   # num = random.randint(8)
   nav_flug = nav_item_click("プロフ検索", driver, wait)
-  # if not nav_flug:
-  #   print(f"{name} :プロフ検索に移動できません")
+  if not nav_flug:
+    print(f"{name} :プロフ検索に移動できないため、足跡付けをやめます")
+    return
     # print(driver.current_url)
     # print(f"{name} {login_id} {password}  でログインします")
     # login_flug = login(name, login_id, password, driver, wait,)
@@ -3074,7 +3138,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     # 足跡を付けた分だけ user_icon が進むと一覧の件数を超えて IndexError になる。
     # 足りなければ下までスクロールして読み込み、それでも足りなければ打ち切る。
     if len(login_users) <= user_icon:
-      driver.execute_script("window.scrollTo(0, document.documentElement.scrollHeight);")
+      human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(2.0)
       login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
@@ -3106,7 +3170,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
         return
       # user_icon を進めた直後なので、一覧の件数を超えていないか確認する
       if len(login_users) <= user_icon:
-        driver.execute_script("window.scrollTo(0, document.documentElement.scrollHeight);")
+        human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(2.0)
         login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
@@ -3118,7 +3182,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       mail_icon = name_field.find_elements(By.TAG_NAME, value="img")
     # user_icon を進めた結果リストを超えることがあるので、ここで一覧を取り直す
     if len(login_users) <= user_icon:
-      driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+      human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
       wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
       time.sleep(1.0)
       login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
@@ -3134,7 +3198,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       while len(login_users) <= user_icon:
         if bottom_scroll_cnt >= 5:
           break
-        driver.execute_script("window.scrollTo(0, document.documentElement.scrollHeight);")
+        human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(3)
         login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
@@ -3153,7 +3217,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       print(f"{name}:足跡済みのためスキップ {user_name}")
       user_icon += 1
       continue
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", candidate_footprint)
+    human_scroll_into_view(driver, candidate_footprint)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(wait_time)
     catch_warning_screen(driver)
@@ -3202,7 +3266,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
       except Exception as e:
-        print(f"{name}: 一覧へ戻れませんでした（直接移動します）: {type(e).__name__}")
+        print(f"{name}: 「戻る」で一覧へ戻れませんでした（左メニューから開き直します）: {type(e).__name__}")
     else:
       # 戻るリンクはページによって無いことがあるので、無ければ一覧へ直接戻る
       back_links = driver.find_elements(By.CLASS_NAME, value="ds_link_back")
@@ -3210,7 +3274,8 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
         human_click(driver, back_links[0])
         wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
-    # PC 版は一覧（profile_list.php）に戻れていなければ一覧形式の URL へ直接移動する。
+    # 一覧（profile_list.php）に戻れていなければ、左メニューの「プロフ一覧検索」から開き直す
+    # （URL は直接開かない。表示形式は次の周の頭で「プロフ一覧」に切り替える）。
     # プロフィール画面（profile_detail_list.php）に留まると次の周で行が見つからない。
     if pc:
       need_back_to_list = "profile_list.php" not in driver.current_url
@@ -3218,8 +3283,9 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       need_back_to_list = ("profile_list.php" not in driver.current_url
                            and "profile_detail_list.php" not in driver.current_url)
     if need_back_to_list:
-      driver.get(hm_url(driver, "profile_list.php?view=0" if pc else "profile_list.php"))
-      wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
+      if not nav_item_click("プロフ検索", driver, wait):
+        print(f"{name}: プロフ一覧に戻れないため足跡付けを終了します")
+        return
       time.sleep(wait_time)
     # 次の相手へ進める。これが無いと毎回 login_users[user_icon] が同じ人を指し、
     # 同一ユーザーに何度も足跡を付けてしまう（実ログで「り」に5回連続）。
@@ -4802,73 +4868,18 @@ def set_search_conditions(chara_data, driver, wait):
 
 
 def scroll_into_view_and_click(driver, element, label=""):
-  """要素を画面内にスクロールしてから CDP でクリックする。
+  """要素を画面内に出してからマウスで押す。押せたら True。
 
   本番のウィンドウは小さく、ボタンが画面外にあるとクリック座標が
   ビューポートから外れて押せない（is_displayed() は画面外でも True）。
-  表示範囲に入るまでスクロールしてから押す。
+  human_click が、見えていなければホイールでスクロールして出してから押す
+  （scrollIntoView は使わない）。祖先が position:fixed で画面より広い送信バー等、
+  スクロールしても一部しか出せない要素は、見えている部分を押す。
   """
-  # 祖先に position:fixed があるとスクロールしても座標が動かない。
-  # そのときは要素の「画面内に見えている部分」を狙ってクリックする。
-  for _ in range(3):
-    try:
-      driver.execute_script("""
-        const el = arguments[0];
-        el.scrollIntoView({block:'center', inline:'center'});
-        const r = el.getBoundingClientRect();
-        const vw = window.innerWidth || document.documentElement.clientWidth;
-        const vh = window.innerHeight || document.documentElement.clientHeight;
-        let dx = 0, dy = 0;
-        if (r.right > vw)  dx = r.right - vw + 20;
-        if (r.left < 0)    dx = r.left - 20;
-        if (r.bottom > vh) dy = r.bottom - vh + 20;
-        if (r.top < 0)     dy = r.top - 20;
-        if (dx || dy) window.scrollBy(dx, dy);
-      """, element)
-    except Exception:
-      break
-    time.sleep(0.5)
-    try:
-      state = driver.execute_script("""
-        const r = arguments[0].getBoundingClientRect();
-        const vw = window.innerWidth || document.documentElement.clientWidth;
-        const vh = window.innerHeight || document.documentElement.clientHeight;
-        // 画面と要素の重なり（見えている範囲）
-        const x1 = Math.max(0, r.left),  x2 = Math.min(vw, r.right);
-        const y1 = Math.max(0, r.top),   y2 = Math.min(vh, r.bottom);
-        return {
-          full: r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw,
-          visible: (x2 - x1) > 8 && (y2 - y1) > 8,
-          cx: (x1 + x2) / 2, cy: (y1 + y2) / 2,
-        };
-      """, element)
-    except Exception:
-      state = None
-    if state and state.get("full"):
-      return human_click(driver, element)
-    if state and state.get("visible"):
-      # 一部しか見えていない（祖先が fixed で画面より広い等）。
-      # 見えている範囲の中心を CDP でクリックする。単発 move だとワープに見えるので、
-      # _glide で直前のカーソル位置から軌跡を描いてから押す。
-      x, y = state["cx"], state["cy"]
-      if label:
-        print(f"  {label}: 一部のみ表示 → 見えている位置({int(x)},{int(y)})を押します")
-      try:
-        ensure_focused(driver)
-        gx, gy = _glide(driver, x, y)
-        time.sleep(random.uniform(0.08, 0.3))
-        for ev in ("mousePressed", "mouseReleased"):
-          driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-            "type": ev, "x": gx, "y": gy, "button": "left", "clickCount": 1})
-          if ev == "mousePressed":
-            time.sleep(random.uniform(0.05, 0.14))
-        time.sleep(random.uniform(0.2, 0.5))
-        return True
-      except Exception:
-        pass
-  if label:
-    print(f"  {label}: 画面内に収まりません（そのまま試行します）")
-  return human_click(driver, element)
+  ok = human_click(driver, element)
+  if not ok and label:
+    print(f"  {label}: 画面内に出せず押せませんでした")
+  return ok
 
 
 def _visible_modal_text(driver):
@@ -5086,10 +5097,55 @@ def _leave_media_confirm(driver, name):
   return False
 
 
+def _choose_file_via_chooser(driver, trigger, input_id, file_path, name=""):
+  """trigger をマウスで押してファイル選択画面を開き、そこで file_path を選ぶ。選べたら True。
+
+  Chrome の DevTools の機能（Page.setInterceptFileChooserDialog）で、OS のファイル選択
+  ダイアログを画面に出す代わりに「選択画面が開いた」ことだけを受け取り、
+  DOM.setFileInputFiles でファイルを渡す（Puppeteer の FileChooser と同じ仕組み）。
+  ページから見ると「写真・動画を押す → 選択画面が開く → 少ししてファイルが選ばれる」になる。
+  受け取りを有効にできないときは押さない（OS のダイアログが開くと自動操作で閉じられないため）。
+  """
+  try:
+    driver.execute_cdp_cmd("Page.setInterceptFileChooserDialog", {"enabled": True})
+  except Exception as e:
+    print(f"  [{name}] ファイル選択画面を受け取れないため、画像は送りません: {type(e).__name__}: {e}")
+    return False
+  obj = None
+  try:
+    if not human_click(driver, trigger):
+      print(f"  [{name}] 「写真・動画」を押せませんでした")
+      return False
+    # 選択画面でファイルを探して選ぶ間
+    time.sleep(random.uniform(1.8, 4.5))
+    res = driver.execute_cdp_cmd("Runtime.evaluate", {
+      "expression": f"document.getElementById({json.dumps(input_id)})"})
+    obj = (res.get("result") or {}).get("objectId")
+    if not obj:
+      print(f"  [{name}] ファイル欄(#{input_id})が見つかりません")
+      return False
+    driver.execute_cdp_cmd("DOM.setFileInputFiles", {
+      "files": [os.path.abspath(file_path)], "objectId": obj})
+    return True
+  except Exception as e:
+    print(f"  [{name}] ファイルを選べませんでした: {type(e).__name__}: {e}")
+    return False
+  finally:
+    if obj:
+      try:
+        driver.execute_cdp_cmd("Runtime.releaseObject", {"objectId": obj})
+      except Exception:
+        pass
+    try:
+      driver.execute_cdp_cmd("Page.setInterceptFileChooserDialog", {"enabled": False})
+    except Exception:
+      pass
+
+
 def send_media_file(driver, wait, name, image_path, max_wait=MEDIA_SEND_WAIT_SEC):
   """メッセージ詳細ページで画像ファイルを送る。送れたら True。
 
-  流れ: ＋アイコン(#ds_js_media_display_btn) → ファイル選択(#upload_file)
+  流れ: 「写真・動画」（PC は右メニュー、SP は ＋アイコン）→ ファイル選択(#upload_file)
         → 確認画面(#media-confirm) → 「送信する」(#submit_button)
 
   サイトの JS（messagedetail.js）を読むと、アップロード API が
@@ -5099,22 +5155,27 @@ def send_media_file(driver, wait, name, image_path, max_wait=MEDIA_SEND_WAIT_SEC
   """
   img_conform = driver.find_element(By.ID, value="media-confirm")
   if is_pc_mode(driver):
-    # PC 版には ＋ ボタンが無い。右メニューの「写真・動画」を押すと
-    # サイトの JS が #upload_file をクリックして OS のファイル選択画面が開き、
-    # 自動操作では閉じられなくなる。押さずにファイル欄へ直接ファイルを渡す
-    # （ファイル欄の change イベントで確認画面が出るのは SP と同じ）。
+    # PC 版には ＋ ボタンが無い。右メニューの「写真・動画」をマウスで押して
+    # ファイル選択画面を開き、そこでファイルを選ぶ（_choose_file_via_chooser）。
+    # 以前は押さずにファイル欄へ直接渡していたが、人の操作ではありえない流れだった。
+    trigger = driver.find_elements(
+      By.CSS_SELECTOR, ".pc_right_bar .ds_message_detail_menu_item.upload_picture")
+    if not trigger:
+      print(f"  [{name}] 右メニューに「写真・動画」が見つかりません")
+      return False
     time.sleep(random.uniform(0.5, 1.2))
+    if not _choose_file_via_chooser(driver, trigger[0], "upload_file", image_path, name):
+      return False
   else:
     plus_icon = driver.find_elements(By.ID, value="ds_js_media_display_btn")
     if not plus_icon:
       print(f"  [{name}] 画像の＋アイコンが見つかりません")
       return False
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", plus_icon[0])
     time.sleep(1)
     human_click(driver, plus_icon[0])
     time.sleep(1)
-  upload_file = driver.find_element(By.ID, "upload_file")
-  upload_file.send_keys(image_path)
+    upload_file = driver.find_element(By.ID, "upload_file")
+    upload_file.send_keys(image_path)
 
   # 確認画面はファイル読み込み後に出る（サイト側に 3 秒のタイムアウト保険あり）
   for _ in range(16):
@@ -5128,8 +5189,7 @@ def send_media_file(driver, wait, name, image_path, max_wait=MEDIA_SEND_WAIT_SEC
 
   def _click_submit():
     submit = driver.find_element(By.ID, value="submit_button")
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", submit)
-    human_click(driver, submit)
+    human_click(driver, submit)  # 画面外ならホイールで出してから押す
 
   _click_submit()
   clicks = 1
@@ -5171,56 +5231,29 @@ def send_media_file(driver, wait, name, image_path, max_wait=MEDIA_SEND_WAIT_SEC
 
 
 def _select_option_value(driver, select_el, value):
-  """<select> の値を選ぶ。option が非表示でも動くようにする。
+  """<select> の値を選ぶ。選べたら True。
 
-  このサイトの select は option が display:none のことがあり、
-  Selenium の Select.select_by_value は ElementNotInteractableException
-  になる。CDP の実クリックで select を開き、キーボードで選択する。
-  失敗したら最後の手段として JS で値を設定する。
+  プルダウン本体をマウスで押して開き、キー操作で選ぶ（human_click → _human_select_option）。
+  このサイトの select は option が display:none のことがあるが、option は
+  クリック位置ではなくラベルで選ぶので問題ない。
+  選べなかったときに JS で値を入れることはしない（本人の方針 2026-12-15:
+  マウス以外の方法での選択は絶対にしない）。
   """
-  from selenium.webdriver.support.ui import Select
-  try:
-    Select(select_el).select_by_value(str(value))
+  if str(select_el.get_attribute("value")) == str(value):
     return True
-  except Exception:
-    pass
-  # キーボードで選ぶ（select をフォーカスして上下キー）
-  try:
-    opts = driver.execute_script(
-      "return [...arguments[0].options].map(o => o.value);", select_el)
-    target = opts.index(str(value))
-    cur = driver.execute_script("return arguments[0].selectedIndex;", select_el)
-    human_click(driver, select_el)
-    time.sleep(0.4)
-    key = "ArrowDown" if target > cur else "ArrowUp"
-    code = 40 if target > cur else 38
-    for _ in range(abs(target - cur)):
-      for t in ("rawKeyDown", "keyUp"):
-        driver.execute_cdp_cmd("Input.dispatchKeyEvent", {
-          "type": t, "key": key, "code": key, "windowsVirtualKeyCode": code})
-      time.sleep(0.15)
-    for t in ("rawKeyDown", "keyUp"):
-      driver.execute_cdp_cmd("Input.dispatchKeyEvent", {
-        "type": t, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13})
-    time.sleep(0.4)
-    now = driver.execute_script(
-      "return arguments[0].options[arguments[0].selectedIndex].value;", select_el)
-    if str(now) == str(value):
-      return True
-  except Exception:
-    pass
-  # 最後の手段
-  try:
-    driver.execute_script("""
-      const s = arguments[0], v = String(arguments[1]);
-      s.value = v;
-      s.dispatchEvent(new Event('change', {bubbles: true}));
-    """, select_el, str(value))
-    now = driver.execute_script(
-      "return arguments[0].options[arguments[0].selectedIndex].value;", select_el)
-    return str(now) == str(value)
-  except Exception:
+  target = None
+  for opt in select_el.find_elements(By.TAG_NAME, "option"):
+    if str(opt.get_attribute("value")) == str(value):
+      target = opt
+      break
+  if target is None:
+    print(f"[select] 値 {value} の項目がありません")
     return False
+  try:
+    human_click(driver, target)
+  except HumanSelectError:
+    return False
+  return str(select_el.get_attribute("value")) == str(value)
 
 
 def set_footprint_settings(driver, wait):
@@ -6105,60 +6138,30 @@ def human_scroll(driver, times=None):
   """人間的なスクロール動作を模倣（本物の wheel イベント＋豊かなランダム性）。
 
   window.scrollBy は wheel/タッチのデルタが残らないため計測側に不自然に見える。
-  CDP の mouseWheel を使い、さらに:
-    - tick サイズを混在させる（微調整20-60 / 中60-150 / 時々大きなフリック200-400）
-    - スクロール量の分布も3種（短くさっと / 通常 / 長い読み）
-    - 約15%で「少し読み過ぎて少しずつ戻す」補正
+  human_input.human_wheel（直前のカーソル位置で回す。Windows はホイールの目盛り、
+  Mac はトラックパッドのスワイプ）を使い、さらに:
+    - スクロール量の分布を3種（短くさっと / 通常 / 長い読み）
+    - 約15%で「少し読み過ぎて戻す」補正
     - 各スクロール後のポーズを重み付きでばらつかせる（素早い走査〜長い読了）
+  ホイールが回せなくても JS でのスクロールには切り替えない。
   """
   if times is None:
     times = random.randint(1, 3)
-  try:
-    cx = driver.execute_script("return Math.round((window.innerWidth||800)/2);") or 400
-    cy = driver.execute_script("return Math.round((window.innerHeight||600)*0.6);") or 360
-  except Exception:
-    cx, cy = 400, 360
-
-  def _wheel(dy):
-    try:
-      driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-        "type": "mouseWheel", "x": cx, "y": cy,
-        "deltaX": 0, "deltaY": dy})
-    except Exception:
-      # wheel が届かなければ JS スクロールにフォールバック（痕跡は弱いが止まらない）
-      driver.execute_script(f"window.scrollBy(0, {dy});")
-
   for _ in range(times):
-    # スクロール量の分布: さっと見る / 通常 / 長い読み（大きなフリック多め）
-    remaining = random.choice([
+    # スクロール量の分布: さっと見る / 通常 / 長い読み
+    amount = random.choice([
       random.randint(80, 250),
       random.randint(200, 500),
       random.randint(400, 900),
     ])
-    while remaining > 0:
-      r = random.random()
-      if r < 0.15:
-        dy = random.randint(200, min(400, max(200, remaining)))   # 大きなフリック
-      elif r < 0.55:
-        dy = random.randint(60, 150)                              # 中ステップ
-      else:
-        dy = random.randint(20, 60)                               # 微調整（細かい感じ）
-      if remaining > 0 and dy > remaining + 100:
-        dy = max(40, remaining)  # 目標を大きく超えないように
-      _wheel(dy)
-      remaining -= dy
-      time.sleep(random.uniform(0.03, 0.14))
-    # 読み過ぎ補正: 少し下まで行ってから少しずつ戻す（約15%）
+    if not human_wheel(driver, amount):
+      return
+    # 読み過ぎ補正: 少し下まで行ってから戻す（約15%）
     if random.random() < 0.15:
-      over = random.randint(40, 120)
-      _wheel(over)
+      over = random.randint(60, 160)
+      human_wheel(driver, over)
       time.sleep(random.uniform(0.3, 0.9))
-      back = over
-      while back > 0:
-        b = min(back, random.randint(20, 60))
-        _wheel(-b)
-        back -= b
-        time.sleep(random.uniform(0.04, 0.15))
+      human_wheel(driver, -over)
     # 読んでから次のスクロールまで（重み付き: 素早い走査が中心、時々長い読了）
     r = random.random()
     if r < 0.55:
@@ -6194,7 +6197,8 @@ def human_dwell(driver, interest_level="normal"):
 # 既存コードが happymail.human_click(...) のまま呼べるよう再公開する。
 from widget.human_input import (  # noqa: E402,F401
   _element_center, human_click, human_type, human_sleep, ensure_focused,
-  human_press_enter, _glide,
+  human_press_enter, _glide, human_wheel, human_scroll_into_view,
+  human_scroll_to_bottom, HumanSelectError,
 )
 
 

@@ -212,8 +212,31 @@ def happy_exchange_total(exchange_users, today):
   return sum(len(r["users"]) for r in exchange_users.values() if r.get("date") == today)
 
 
+def order_happy_steps(steps):
+  """ハッピーメールの処理 [(名前, 関数), ...] をシャッフルする。ただし返信系は必ずメールチェックの後。
+
+  返信系（マッチング返し・足跡返し）を先にやると、相手から届いた「はじめまして」を
+  読まないうちに定型文を送ってしまう。メールチェックを先にしておけば、届いたメールは
+  一覧にメールのアイコンが付き（未開封でも付く。2026-12-15 に本人が確認）、
+  返信系はアイコンのある相手を飛ばす。
+  足跡付けの位置は自由なので、順番は
+  「メール→返信→足跡」「メール→足跡→返信」「足跡→メール→返信」の3通りになる（各1/3）。
+  """
+  steps = list(steps)
+  random.shuffle(steps)
+  labels = [label for label, _ in steps]
+  if "メールチェック" in labels and "返信系" in labels:
+    i_mail, i_reply = labels.index("メールチェック"), labels.index("返信系")
+    if i_reply < i_mail:
+      # 入れ替えるだけで、残る3通りがちょうど同じ確率になる
+      steps[i_mail], steps[i_reply] = steps[i_reply], steps[i_mail]
+  return steps
+
+
 def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None):
-  """ハッピーメールのタブを巡回して メールチェック → タイプ返し/足跡返し → タイプ付け/足跡付け を行う。
+  """ハッピーメールのタブを巡回して メールチェック・タイプ返し/足跡返し・タイプ付け/足跡付け を行う。
+
+  タブごとに、まずトップでキャラ名を読み、3つの処理を毎回シャッフルした順番で行う。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
   タイプ返し・マッチング返し・足跡返しは happymail.return_footpoint() が内包しており、
@@ -250,15 +273,25 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     if "happymail.co.jp" not in driver.current_url:
       continue
     try:
-      top_url = happymail.hm_url(driver, "mbmenu.php")
-      # SP 版のトップ（/sp/app/html/mbmenu.php）に居る場合も PC 版へ移すので完全一致で見る
-      if driver.current_url.split("?", 1)[0] != top_url:
-        driver.get(top_url)
-        wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
-        happymail.human_sleep(1.0, 2.5)
       # PC 版は幅 1100px 固定。ウィンドウが狭いと送信ボタンや右メニューが
       # 画面外にはみ出すので、足りなければウィンドウを広げる（足りていれば何もしない）
       happymail.ensure_min_window_width(driver)
+      top_url = happymail.hm_url(driver, "mbmenu.php")
+      # キャラ名はトップにしか出ないので、タブごとに最初はトップを開く。
+      # SP 版のトップ（/sp/app/html/mbmenu.php）に居る場合も PC 版へ移すので完全一致で見る
+      current = driver.current_url.split("?", 1)[0]
+      if current != top_url:
+        if "/sp/" in current:
+          # スマホ版のページからは PC 版へクリックで移れないので、このときだけ URL で開く
+          print("[happy] スマホ版のページに居るため、PC 版のトップを開きます")
+          driver.get(top_url)
+          wait.until(lambda d: d.execute_script('return document.readyState') == 'complete')
+        else:
+          # 左メニューの「ホーム」を押して戻る（URL を直接開く移動はしない）。
+          # 前の周のモーダルが開いたままだとクリックが遮られるので先に閉じる
+          happymail.close_open_modal(driver, wait)
+          happymail.go_home(driver, wait)
+        happymail.human_sleep(1.0, 2.5)
       ban_flug = happymail.catch_warning_screen(driver)
       if ban_flug:
         print(f"[happy] 警告画面を検知したためスキップ: {ban_flug}")
@@ -266,8 +299,9 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
         notify_happy_warning_once(handle, idx + 1, len(handles), ban_flug, driver.current_url, mail_info, now)
         continue
       name_ele = driver.find_elements(By.CLASS_NAME, 'ds_user_display_name')
-      if not name_ele:
-        print("[happy] キャラ名の取得に失敗しました")
+      if not name_ele or "mbmenu.php" not in driver.current_url:
+        # トップ以外の .ds_user_display_name はページ名なので、キャラ名として使わない
+        print("[happy] キャラ名の取得に失敗しました（トップを開けていません）")
         continue
       name = name_ele[0].text
       # 警告画面ではキャラ名が読めないので、分かった時点でタブと紐付けて覚えておく
@@ -298,7 +332,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     post_title = chara.get("post_title", "")
 
     # --- メールチェック ---
-    if 6 <= now.hour < 24:
+    def _step_mail():
       try:
         print("💌新着メールチェック開始")
         happymail_new = happymail.multidrivers_checkmail(
@@ -336,7 +370,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     # --- タイプ返し / マッチング返し / 足跡返し ---
     # 約20分おき（1ループ=約10分なので HAPPY_REPLY_EVERY_N_ROLL 回に1回）に実行し、
     # タイプ返し＋足跡返しの合計が1日 HAPPY_REPLY_DAILY_LIMIT 件を超えないようにする。
-    if 6 <= now.hour < 23:
+    def _step_reply():
       today = now.date()
       used = happy_daily_used(happy_daily_counter, name, today)
       remaining = HAPPY_REPLY_DAILY_LIMIT - used
@@ -374,11 +408,10 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           traceback.print_exc()
 
     # --- タイプ付け / 足跡付け ---
-    # 6〜22時台は毎周、深夜(0〜5時台)はループ3回に1回だけ実行。
+    # 6〜22時台だけ毎周実行する（深夜 0〜5時台はやらない。本人の指示 2026-12-15）。
     # 件数は「1日予算 ÷ 残りループ数」で配分する（毎ループ9〜14件だと
     # 1日最大1000件超になり、件数そのものが BAN 材料になっていた）。
-    do_footprint = (6 <= now.hour < 23) or (0 <= now.hour < 6 and roll_cnt % 3 == 0)
-    if do_footprint:
+    def _step_foot():
       today_f = now.date()
       foot_used = happy_daily_used(happy_foot_counter, name, today_f)
       # 23時までの残りループ数（1ループ≈10分 → 1時間6ループ）で概算
@@ -406,6 +439,24 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
       except Exception as e:
         print(f"[happy] {name}❌ 足跡付け・タイプ付けでエラー: {type(e).__name__}: {e}")
         traceback.print_exc()
+
+    # この周でやること。毎回「メール → 返信系 → 足跡付け」の同じ順番で回ると
+    # 機械的なので、順番を毎回シャッフルする（各処理は左メニューから入るので、
+    # どの順でも動く。トップへ戻るかどうかも各処理の中でばらつかせている）。
+    steps = []
+    if 6 <= now.hour < 24:
+      steps.append(("メールチェック", _step_mail))
+    if 6 <= now.hour < 23:
+      steps.append(("返信系", _step_reply))
+      # 足跡付けは 6〜22時台だけ（深夜 0〜5時台はやらない）
+      steps.append(("足跡付け", _step_foot))
+    steps = order_happy_steps(steps)
+    if steps:
+      print(f"[happy] {name} この周の順番: {' → '.join(label for label, _ in steps)}")
+    for step_idx, (_label, step) in enumerate(steps):
+      if step_idx:
+        happymail.human_sleep(0.8, 3.0)  # 次の処理へ移る前の一拍
+      step()
 
     happymail.human_sleep(1.5, 4.0)
   print("💌💌💌<<<<<<<ハッピーメール巡回終了>>>>>>>>💌💌💌")
@@ -1013,8 +1064,8 @@ def main_syori():
 
     loops_since_rest += 1
 
-    # 1ループの長さを毎回 590〜610 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
-    loop_target_sec = random.uniform(590, 610)
+    # 1ループの長さを毎回 570〜630 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
+    loop_target_sec = random.uniform(570, 630)
     elapsed_time = time.time() - start_loop_time  # 経過時間を計算する
     print(f"今回のループ時間: {loop_target_sec:.1f}秒")
     wait_cnt = 0
