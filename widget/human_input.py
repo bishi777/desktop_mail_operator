@@ -13,6 +13,7 @@ isTrusted:true になり、実際の操作と区別がつかない。
 """
 import os
 import re
+import sys
 import glob
 import json
 import time
@@ -21,7 +22,7 @@ import urllib.request
 
 from selenium import webdriver
 from selenium.webdriver.chrome.service import Service
-from selenium.common.exceptions import ElementClickInterceptedException
+from selenium.common.exceptions import ElementClickInterceptedException, ElementNotInteractableException
 
 
 # --- chromedriver の選択 --------------------------------------------------
@@ -132,8 +133,35 @@ def human_sleep(min_sec=1.0, max_sec=3.0):
   time.sleep(t)
 
 
+class _NoClickPoint(Exception):
+  """マウスで押せる位置が無い要素（表示されていない要素）。"""
+
+
+class _DropdownOption(Exception):
+  """閉じたプルダウン(<select>)の中の <option>。_human_select_option で選ぶ。"""
+
+
+class HumanSelectError(Exception):
+  """プルダウンの項目をマウスとキー操作で選べなかった（マウス以外の方法では選ばない）。"""
+
+
 def _element_center(driver, element):
-  """要素の中心のビューポート座標 (x, y) を返す。画面外なら中央へスクロールしてから測る。"""
+  """要素の中心のビューポート座標 (x, y) を返す。画面外なら中央へスクロールしてから測る。
+
+  閉じたプルダウンの <option> や表示されていない要素は位置が (0,0)・大きさ0になる。
+  そこをマウスで押すと画面左上の別の要素（「戻る」やロゴ等）を押してしまう
+  （2026-12-15: Select(...).select_by_visible_text が左上を押してページを移動し、
+  プロフ編集・検索条件の項目が反映されなかった）。
+  <option> は _DropdownOption、表示されていない要素は _NoClickPoint を投げて知らせる。
+  """
+  info = driver.execute_script(
+    "const e = arguments[0], r = e.getBoundingClientRect(), s = e.closest('select');"
+    "return {tag: e.tagName, l: r.left, t: r.top, w: r.width, h: r.height,"
+    "        dropdown: !!s && !s.multiple && !(s.size > 1)};", element) or {}
+  if str(info.get("tag", "")).upper() == "OPTION" and info.get("dropdown"):
+    raise _DropdownOption()
+  if not (info.get("w") or info.get("h") or info.get("l") or info.get("t")):
+    raise _NoClickPoint(info.get("tag"))
   driver.execute_script(
     "arguments[0].scrollIntoView({block:'center', inline:'center'});", element)
   time.sleep(random.uniform(0.15, 0.4))
@@ -241,58 +269,158 @@ def _glide(driver, tx, ty, steps=None):
   return tx, ty
 
 
+def _mouse_click(driver, element, move_steps=None):
+  """CDP のマウス操作で押す本体。押せなければ例外を投げる（他の方法では押さない）。
+
+  閉じたプルダウンの <option> なら _DropdownOption、表示されていない要素なら
+  _NoClickPoint を投げる（_element_center が判定する）。
+  """
+  # タブが前面でないと CDP のマウスイベントが無視されるので先に前面化する
+  ensure_focused(driver)
+  x, y = _element_center(driver, element)
+  if move_steps is not None:
+    x, y = _glide(driver, x, y, steps=move_steps)
+  else:
+    x, y = _glide(driver, x, y)
+
+  # 狙いを定める間（押す直前の一拍）
+  time.sleep(random.uniform(0.08, 0.45))
+  for ev in ("mousePressed", "mouseReleased"):
+    driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
+      "type": ev,
+      "x": x, "y": y,
+      "button": "left",
+      "clickCount": 1,
+    })
+    if ev == "mousePressed":
+      time.sleep(random.uniform(0.05, 0.16))  # 押してから離すまで
+  # 押した後の一拍（人はクリック直後すぐ次の操作をしない）
+  time.sleep(random.uniform(0.1, 0.5))
+
+
+def _select_dropdown_option(driver, option):
+  """プルダウンの項目を _human_select_option で選ぶ。失敗はすべて HumanSelectError にする。"""
+  try:
+    return _human_select_option(driver, option)
+  except HumanSelectError:
+    raise
+  except Exception as e:
+    print(f"[human_select] ❌ プルダウンの選択中にエラー: {type(e).__name__}: {e}")
+    raise HumanSelectError(f"プルダウンの選択中にエラー: {type(e).__name__}") from e
+
+
 def human_click(driver, element, move_steps=None):
-  """CDP で実際のマウス操作を再現してクリックする。
+  """CDP で実際のマウス操作を再現してクリックする。押せたら True、押せなければ False。
 
   直前のカーソル位置からベジェ曲線を描いて対象まで移動（_glide: 距離比例点数・
   行き過ぎ修正・settle 付き）し、mouseMoved → mousePressed → mouseReleased を送る。
   isTrusted:true かつ先行イベント付きになり、JS クリックの痕跡が残らない。
-
   move_steps を明示すると _glide の点数を固定できる（通常は None＝距離応答）。
-  フォールバックは W3C element.click() のみ（isTrusted:true で軌跡だけ無い）。
-  JS click（isTrusted:false）は使わない — Clarity のセッション録画に
-  「移動なしクリック」として残るため。
+
+  方針（本人の指示 2026-12-15）: 手動の操作に見せるため、クリックはすべてマウスを
+  動かして押す。マウスで押せなかったときに W3C の element.click()（軌跡なし）や
+  JS click で押し直すことはしない。押し直すと、マウスの押下が実は届いていた場合に
+  二度押し（送信ボタンなら二重送信）にもなる。
+  プルダウンの項目だけは、本体をマウスで押して開きキーで選ぶ（選べなければ
+  HumanSelectError を投げる）。
   """
   try:
-    # タブが前面でないと CDP のマウスイベントが無視されるので先に前面化する
-    ensure_focused(driver)
-    x, y = _element_center(driver, element)
-    if move_steps is not None:
-      x, y = _glide(driver, x, y, steps=move_steps)
-    else:
-      x, y = _glide(driver, x, y)
-
-    # 狙いを定める間（押す直前の一拍）
-    time.sleep(random.uniform(0.08, 0.45))
-    for ev in ("mousePressed", "mouseReleased"):
-      driver.execute_cdp_cmd("Input.dispatchMouseEvent", {
-        "type": ev,
-        "x": x, "y": y,
-        "button": "left",
-        "clickCount": 1,
-      })
-      if ev == "mousePressed":
-        time.sleep(random.uniform(0.05, 0.16))  # 押してから離すまで
-    # 押した後の一拍（人はクリック直後すぐ次の操作をしない）
-    time.sleep(random.uniform(0.1, 0.5))
+    _mouse_click(driver, element, move_steps)
     return True
+  except _DropdownOption:
+    return _select_dropdown_option(driver, element)
+  except _NoClickPoint:
+    print("[human_click] 画面に表示されていない要素のため押しません")
+    return False
   except Exception as e:
-    print(f"[human_click] CDP クリック失敗({type(e).__name__}) → W3C クリックにフォールバック")
-    try:
-      # W3C 経路は isTrusted:true（軌跡だけ無い）。JS click ではないので安全側。
-      element.click()
-      return True
-    except Exception:
-      # overlay で寸断された場合: 中央へスクロールしてから W3C をもう一度
-      try:
-        driver.execute_script(
-          "arguments[0].scrollIntoView({block:'center', inline:'center'});", element)
-        time.sleep(random.uniform(0.2, 0.5))
-        element.click()
-        return True
-      except Exception as e2:
-        print(f"[human_click] W3C クリックも失敗: {type(e2).__name__}: {e2}")
-        return False
+    print(f"[human_click] マウスで押せませんでした（{type(e).__name__}）。マウス以外の方法では押しません")
+    return False
+
+
+def _press_key(driver, key, code=None, vk=None, text=None):
+  """CDP で1打鍵（keyDown → keyUp）を送る。text を渡すと文字入力になる。"""
+  down = {"type": "keyDown", "key": key}
+  if code:
+    down["code"] = code
+  if vk:
+    down["windowsVirtualKeyCode"] = vk
+    down["nativeVirtualKeyCode"] = vk
+  if text is not None:
+    down["text"] = text
+    down["unmodifiedText"] = text
+  driver.execute_cdp_cmd("Input.dispatchKeyEvent", down)
+  time.sleep(random.uniform(0.03, 0.08))
+  up = {k: v for k, v in down.items() if k not in ("text", "unmodifiedText")}
+  up["type"] = "keyUp"
+  driver.execute_cdp_cmd("Input.dispatchKeyEvent", up)
+
+
+def _human_select_option(driver, option):
+  """閉じたプルダウンの <option> を、人と同じく「本体をマウスで押す → キーで選ぶ」で選ぶ。
+
+  開いた一覧はページの外に描かれるので、一覧の中の項目はマウスで押せない
+  （CDP のマウスはページの座標にしか届かない）。そこで本体をマウスで押したあと:
+    - Windows 等: ページ内の一覧が開き、キーはそこへ届く → 矢印で目的の行へ動かし Enter
+    - Mac      : OS のメニューが開き、キーは届かない → 項目名を打つ（タイプアヘッド）。
+                 選ばれるとメニューは自動で閉じる（2026-12-15 Mac で実測）
+  どれも isTrusted:true の change が出る。
+  選べなかったときは HumanSelectError を投げる。マウス以外の方法（W3C の
+  option.click() 等）では絶対に選ばない（本人の方針: すべてマウスを動かして押す）。
+  戻り値: 選べたら True
+  """
+  sel = driver.execute_script("return arguments[0].closest('select');", option)
+  st = lambda: driver.execute_script("""
+    const o = arguments[0], s = o.closest('select'), opts = [...s.options];
+    let open = false;
+    try { open = s.matches(':open'); } catch (e) {}
+    return {cur: s.selectedIndex, idx: opts.indexOf(o), open: open,
+            label: (o.label || o.textContent || '').trim(),
+            usable: opts.map(x => !x.disabled && !(x.parentElement.tagName === 'OPTGROUP' && x.parentElement.disabled))};
+  """, option)
+  s0 = st()
+  if s0["cur"] == s0["idx"]:
+    return True  # 既に選ばれている（人も触らない）
+
+  human_click(driver, sel)  # 本体をマウスで押して開く
+  time.sleep(random.uniform(0.3, 0.8))  # 一覧を眺める間
+
+  s1 = st()
+  if sys.platform != "darwin":
+    # ページ内の一覧（開いていなくても、Windows の閉じたプルダウンは矢印で値が動く）
+    usable = [i for i, u in enumerate(s1["usable"]) if u]
+    if s1["idx"] in usable:
+      start = usable.index(s1["cur"]) if s1["cur"] in usable else -1
+      steps = usable.index(s1["idx"]) - start
+      key, vk = ("ArrowDown", 40) if steps > 0 else ("ArrowUp", 38)
+      for _ in range(abs(steps)):
+        _press_key(driver, key, key, vk)
+        time.sleep(random.uniform(0.02, 0.09))
+      time.sleep(random.uniform(0.15, 0.4))
+      if st()["open"]:
+        _press_key(driver, "Enter", "Enter", 13)  # 一覧で決定
+        time.sleep(random.uniform(0.2, 0.4))
+  s2 = st()
+  if s2["cur"] != s2["idx"] and s2["label"]:
+    # 項目名を打って選ぶ（Mac。Windows で矢印が効かなかったときの予備にもなる）
+    if s2["open"] and sys.platform != "darwin":
+      _press_key(driver, "Escape", "Escape", 27)  # ページ内の一覧は閉じてから打つ
+      time.sleep(0.2)
+    for ch in s2["label"]:
+      _press_key(driver, ch, text=ch)
+      time.sleep(random.uniform(0.05, 0.15))  # 間が1秒空くと打ち直し扱いになる
+    time.sleep(random.uniform(0.2, 0.4))
+  s3 = st()
+  if s3["open"]:
+    _press_key(driver, "Escape", "Escape", 27)
+    time.sleep(0.2)
+    if st()["open"]:
+      # Mac の OS メニューはキーで閉じないので、フォーカスを外して閉じる
+      driver.execute_script("arguments[0].blur();", sel)
+  if s3["cur"] == s3["idx"]:
+    return True
+  # マウス以外の方法（W3C の option.click() 等）では絶対に選ばない。失敗として知らせる。
+  print(f"[human_select] ❌ 「{s3['label']}」をマウスとキー操作で選べませんでした（選択していません）")
+  raise HumanSelectError(f"「{s3['label']}」をマウスとキー操作で選べませんでした")
 
 
 def _set_clipboard_windows(text):
@@ -465,27 +593,27 @@ def human_type(driver, element, text, clear=True):
 # 無いため Clarity のセッション録画に不自然に残る。ここで patch を当てれば
 # 全呼び出し箇所が一括で軌跡付きクリックに変身する（今後のコードも自動適用）。
 #
-# 再帰ガード: human_click 内のフォールバック element.click() は元の click に
-# 戻りたいので、_in_fallback フラグで分岐する。driver は WebElement._parent から得る。
+# 元の click（W3C、軌跡なし）には一切落とさない（本人の方針 2026-12-15:
+# すべてマウスを動かして押す）。押せなければ元の click() と同じく例外を投げるので、
+# 呼び出し側の except（StaleElementReferenceException 等）はそのまま効く。
+# driver は WebElement._parent から得る。
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.remote.webelement import WebElement
-
-_orig_we_click = WebElement.click
-_in_fallback = {"on": False}
 
 
 def _humanized_we_click(self):
     drv = getattr(self, "_parent", None)
-    if drv is None or _in_fallback["on"]:
-        return _orig_we_click(self)
-    _in_fallback["on"] = True
+    if drv is None:
+        raise WebDriverException("driver が分からないためマウスで押せません")
     try:
-        human_click(drv, self)
-        return None  # 元の click() は None を返すので揃える
-    except Exception:
-        # 万一人ごしくなっても元の click に落ちる（無限再帰にはならない）
-        return _orig_we_click(self)
-    finally:
-        _in_fallback["on"] = False
+        _mouse_click(drv, self)
+    except _DropdownOption:
+        # プルダウンの項目は本体をマウスで押して開き、キーで選ぶ（選べなければ HumanSelectError）
+        _select_dropdown_option(drv, self)
+    except _NoClickPoint:
+        print("[human_click] 画面に表示されていない要素のため押しません")
+        raise ElementNotInteractableException("マウスで押せませんでした（画面に表示されていない）")
+    return None  # 元の click() は None を返すので揃える
 
 
 WebElement.click = _humanized_we_click
