@@ -233,10 +233,14 @@ def order_happy_steps(steps):
   return steps
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None):
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
   """ハッピーメールのタブを巡回して メールチェック・タイプ返し/足跡返し・タイプ付け/足跡付け を行う。
 
   タブごとに、まずトップでキャラ名を読み、3つの処理を毎回シャッフルした順番で行う。
+  ときどき「見るだけの寄り道」（happymail.wander_browse）も順番のどこかに混ぜる。
+
+  resting=True（BANリスクスコアが休憩ラインを超えた後の休憩中）は、メールチェック
+  （届いたメールの確認と返信）だけ行い、返信系・足跡付けは休む（本人の指示 2026-12-16）。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
   タイプ返し・マッチング返し・足跡返しは happymail.return_footpoint() が内包しており、
@@ -429,11 +433,13 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
         if mf_cnt > 0 or type_cnt > 0:
           print(f"🐾[happy] 足跡付け{mf_cnt}件 タイプ付け{type_cnt}件開始🐾 "
                 f"(予算 {foot_used}/{HAPPY_FOOT_DAILY_BUDGET})")
-          happymail.mutidriver_make_footprints(
+          done_cnt = happymail.mutidriver_make_footprints(
             name, login_id, password, driver, wait, mf_cnt, type_cnt,
           )
-          happy_daily_add(happy_foot_counter, name, today_f, mf_cnt)
-          print("[happy] 足跡付け・タイプ付け終了🐾")
+          # 足跡帳で飛ばした・候補切れで途中終了した分は数えない（実際に付けた人数だけ予算から引く）
+          done_cnt = done_cnt if isinstance(done_cnt, int) else mf_cnt
+          happy_daily_add(happy_foot_counter, name, today_f, done_cnt)
+          print(f"[happy] 足跡付け・タイプ付け終了🐾（足跡 {done_cnt}/{mf_cnt}件）")
         else:
           print(f"[happy] {name} 足跡予算消化済み（{foot_used}/{HAPPY_FOOT_DAILY_BUDGET}）— スキップ")
       except Exception as e:
@@ -446,10 +452,15 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     steps = []
     if 6 <= now.hour < 24:
       steps.append(("メールチェック", _step_mail))
-    if 6 <= now.hour < 23:
+    if 6 <= now.hour < 23 and not resting:
       steps.append(("返信系", _step_reply))
       # 足跡付けは 6〜22時台だけ（深夜 0〜5時台はやらない）
       steps.append(("足跡付け", _step_foot))
+    # 見るだけの寄り道: 休憩中は約50%、通常は約25%の周で、順番のどこかに1回混ぜる
+    if 6 <= now.hour < 23 and random.random() < (0.5 if resting else 0.25):
+      steps.append(("寄り道", lambda: happymail.wander_browse(name, driver, wait)))
+    if resting:
+      print(f"[happy] {name} 休憩中のため、メールチェック以外（返信系・足跡付け）はお休み")
     steps = order_happy_steps(steps)
     if steps:
       print(f"[happy] {name} この周の順番: {' → '.join(label for label, _ in steps)}")
@@ -627,6 +638,7 @@ def main_syori():
   loops_since_rest = 0      # 休憩なしで続いている連続ループ数（疲労点）
   danger_notified = False   # デンジャーゾーンの通知メール送信済みフラグ
   rest_until = None         # 休憩終了時刻（datetime or None）
+  happy_rest_until = None   # スコアが休憩ライン(30点)を超えたときの、ハッピーメールだけの休憩終了時刻
   # 6時間進捗報告を全ポート分まとめて1通で送るための集計（widget/progress_report.py）
   progress = progress_report.ProgressAggregator("pcmax", PORT, "PCMAX 6時間の進捗報告")
   # ハッピーメール版の進捗報告（PCMAX と同じ仕組み・同じ締め時刻で別メールにする）
@@ -971,8 +983,16 @@ def main_syori():
     progress.flush(mail_info)
 
     # --- ハッピーメール巡回（PCMAXのタブ巡回が終わってから）---
+    # スコアが休憩ライン（30点）を超えた後の休憩中は、メールチェック（届いたメールの確認と返信）
+    # だけ行い、返信系・足跡付けは休む（本人の指示 2026-12-16）。PCMAX は上でいつも通り回っている。
+    happy_resting = bool(happy_rest_until and datetime.now() < happy_rest_until)
+    if happy_resting:
+      print(f"😴[happy] 休憩中（{happy_rest_until.strftime('%H:%M')} まで）— メールチェックだけ行います")
+    elif happy_rest_until:
+      happy_rest_until = None
+      print("😴[happy] 休憩終了 — 返信系・足跡付けも再開します")
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
@@ -1005,20 +1025,25 @@ def main_syori():
     exchange_total = happy_exchange_total(happy_exchange_users, _today_risk)
     # [返信] = タイプ返し・足跡返し・マッチング返しの件数（表示のみ）
     reply_breakdown = {k: happy_today_total(c, _today_risk) for k, c in happy_reply_counters.items()}
-    try:
-      score = ban_risk.evaluate(
-        driver,
-        foot_used=foot_used_total,
-        foot_budget=HAPPY_FOOT_DAILY_BUDGET * _n_chara,
-        msg_used=exchange_total,
-        msg_limit=HAPPY_EXCHANGE_DAILY_LIMIT * _n_chara,
-        loops_since_rest=loops_since_rest,
-        reply_breakdown=reply_breakdown,
-      )
-      ban_risk.print_report(score)
-    except Exception as e:
-      print(f"[ban_risk] スコアリング失敗（続行）: {type(e).__name__}: {e}")
-      score = None
+    score = None
+    if happy_resting:
+      # 休憩中はメールチェックだけの軽い周なので測らない（休憩の延長判定もしない。休憩明けから測り直す）
+      print(f"[ban_risk] ハッピーメール休憩中のためスコア計算はお休み（{happy_rest_until.strftime('%H:%M')} まで）")
+    else:
+      try:
+        score = ban_risk.evaluate(
+          driver,
+          foot_used=foot_used_total,
+          foot_budget=HAPPY_FOOT_DAILY_BUDGET * _n_chara,
+          msg_used=exchange_total,
+          msg_limit=HAPPY_EXCHANGE_DAILY_LIMIT * _n_chara,
+          loops_since_rest=loops_since_rest,
+          reply_breakdown=reply_breakdown,
+        )
+        ban_risk.print_report(score)
+      except Exception as e:
+        print(f"[ban_risk] スコアリング失敗（続行）: {type(e).__name__}: {e}")
+        score = None
 
     if score and score["level"] == "DANGER":
       # デンジャーゾーン → 通知メール1通＋完全休憩（45〜90分、操作しない）
@@ -1061,8 +1086,20 @@ def main_syori():
     else:
       # デンジャーを抜けたら通知フラグをリセット（次のゾーン侵入でもう1回送れる）
       danger_notified = False
+      # 休憩ライン（30点）超え → ハッピーメールの返信系・足跡付けを休む
+      # （メールチェックと PCMAX は続行・通知メールなし）
+      if score and score["total"] > ban_risk.REST_THRESHOLD:
+        rest_min = ban_risk.rest_minutes()
+        happy_rest_until = datetime.now() + timedelta(minutes=rest_min)
+        loops_since_rest = 0
+        print(f"😴[happy] スコア {score['total']} が休憩ライン {ban_risk.REST_THRESHOLD}点を超えたので、"
+              f"{happy_rest_until.strftime('%H:%M')} まで（{rest_min}分）返信系・足跡付けを休みます"
+              f"（メールチェックと PCMAX は続行）")
 
-    loops_since_rest += 1
+    # 疲労点（休憩なしの連続ループ数）は、ハッピーメールを回した周だけ数える
+    # （休憩中の周・休憩に入った周は数えない）
+    if not happy_resting and happy_rest_until is None:
+      loops_since_rest += 1
 
     # 1ループの長さを毎回 570〜630 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
     loop_target_sec = random.uniform(570, 630)

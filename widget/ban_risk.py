@@ -14,6 +14,10 @@
   40 〜 69    🟡 CAUTION
   >= 70       🔴 DANGER → 通知メール＋45〜90分の完全休憩（呼び出し元が実施）
 
+休憩ライン:
+  > 30        😴 ハッピーメールの返信系・足跡付けを45〜90分休む（メールチェックと PCMAX は続行・
+              通知メールなし。呼び出し元が実施）
+
 環境チェックは driver の現在のタブで JS を1回だけ実行する（負荷軽微）。
 """
 import sys
@@ -32,10 +36,15 @@ def _safe_print(*args):
 # --- レベル閾値 ---
 DANGER_THRESHOLD = 70
 CAUTION_THRESHOLD = 40
+# この点数を「超えたら」ハッピーメールだけ休憩する（本人の指示 2026-12-16）
+REST_THRESHOLD = 30
 
 # --- 環境チェックの加点 ---
 W_DRIVERWEBDEV_TRUE = 40   # navigator.webdriver === true（stealth が効いていない）
-W_FP_COOKIE_MISSING = 15   # __hp__fp 指紋Cookieが未生成
+# __hp__fp 指紋Cookieが未生成。有効期限なし（Chrome を閉じると消える）で、Fingerprint2 を読む
+# 一部のページでしか作られないため、ログインしたまま再起動した普通の人でも無いことがある。
+# 15 → 5 に下げた（本人の了承 2026-12-16）
+W_FP_COOKIE_MISSING = 5
 W_TZ_OFFSET = 5            # タイムゾーンオフセットが JST(-540) でない
 W_PLUGINS_EMPTY = 5        # plugins が空（実Chromeは5個）
 W_UA_MOBILE = 10           # モバイルUA（PC版運用なのに iPhone UA は矛盾元）
@@ -146,7 +155,7 @@ def print_report(score):
     line = "─" * 62
     _safe_print(line)
     _safe_print(f"📊 BANリスクスコア  {s['at'].strftime('%H:%M:%S')}   "
-          f"TOTAL: {s['total']} / DANGER≥{DANGER_THRESHOLD}  →  {icon} {s['level']}")
+          f"TOTAL: {s['total']} / 休憩>{REST_THRESHOLD} / DANGER≥{DANGER_THRESHOLD}  →  {icon} {s['level']}")
     _safe_print(f" [足跡]   {s['foot_used']}/{s['foot_budget']}件  {_bar(s['foot_ratio'])}"
           f"  {s['p_foot']:5.1f}pt (max40)")
     # [メール] = 本日やり取りしたユーザー数（こちらの送信に返信してきた相手）
@@ -168,12 +177,14 @@ def print_report(score):
       _safe_print(" [環境]   (取得失敗)")
     if s["level"] == "DANGER":
       _safe_print(" 🔴 デンジャーゾーン → 通知メール送信＋休憩突入")
+    elif s["total"] > REST_THRESHOLD:
+      _safe_print(f" 😴 休憩ライン（{REST_THRESHOLD}点）超え → ハッピーメールはメールチェックだけにして休憩")
     elif s["level"] == "CAUTION":
       _safe_print(" 🟡 注意ゾーン（監視継続）")
     _safe_print(line)
 
 
 def rest_minutes():
-    """デンジャー時の休憩分数（45〜90分）。"""
+    """休憩分数（45〜90分）。デンジャー休憩・休憩ライン超えの休憩の両方で使う。"""
     import random
     return random.randint(*REST_MINUTES)

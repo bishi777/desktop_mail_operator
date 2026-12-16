@@ -3047,7 +3047,120 @@ def set_mutidriver_make_footprints(driver,wait):
   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
   time.sleep(1.5)
   
+# ===== 見るだけの寄り道（毎周同じページだけ回る機械っぽさを崩す）=====
+# 押してよいのは、この左メニューの項目だけ（本人の指示 2026-12-16）。ページの中のリンク・
+# ボタンは一切押さない（他人のプロフ＝足跡、いいね・タイプ、購入・交換、設定に触れないため）。
+# メッセージ・タイプ・足あとは「新着」の既読化でメールチェック／返信系の判定を変えうるので入れない。
+_WANDER_MENU = ("ホーム", "募集", "ハッピー日記", "マイページ", "プロフ画像検索")
+
+
+def wander_browse(name, driver, wait, max_pages=2):
+  """左メニューの見るだけのページを 1〜max_pages か所開き、ホイールで眺める。開けたページ数を返す。"""
+  if not is_pc_mode(driver):
+    return 0
+  opened = 0
+  for label in random.sample(_WANDER_MENU, k=random.randint(1, max_pages)):
+    try:
+      close_open_modal(driver, wait)
+      if not _nav_item_click_pc(label, driver, wait, check_new=False):
+        continue
+      if catch_warning_screen(driver):
+        return opened
+      opened += 1
+      print(f"[happy] {name}: 寄り道（見るだけ）→ {label}")
+      human_scroll(driver, times=random.randint(1, 4))
+      if random.random() < 0.3:
+        # 少し上へ戻って見直す
+        human_wheel(driver, -random.randint(150, 600))
+      human_sleep(2.0, 8.0)
+    except Exception as e:
+      print(f"[happy] {name}: 寄り道で失敗（無視して続行）: {type(e).__name__}: {e}")
+  return opened
+
+
+# ===== 足跡帳（同じ相手に続けて足跡を付けないための記録）=====
+# 一覧の「閲覧済み」の印(ds_ribbon)はサーバーが返す look_flag で付く（2026-12-16 に確認）が、
+# それでも同じ人へ3周続けて足跡を付けた実ログがあり、印がどのくらいの期間残るかは分からない。
+# 1回の足跡付けの中だけの記録(footprinted_names)は次の周に忘れるので、キャラ名ごとの
+# ファイルに「相手 → 最後に足跡を付けた時刻」を残し、期間内の相手は印と関係なく飛ばす。
+# ポート番号ではなくキャラ名で分けるので、別のポートで同じキャラを動かしても引き継がれる
+# （同じキャラを2つのポートで同時に動かす運用はしない前提）。
+HAPPY_FOOT_REVISIT_DAYS = 3      # 同じ相手にもう一度足跡を付けてよいまでの日数（本人の指示 2026-12-16）
+HAPPY_FOOT_LOG_SKIP_LIMIT = 100  # 足跡帳に載っている相手がこの人数続いたら、この周は打ち切る
+HAPPY_FOOT_LOG_DIR = os.path.join(
+  os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "happy_foot_log")
+
+# プロフ一覧の1行から、相手を見分ける材料を読む（読むだけ。クリックはしない）
+_FOOT_ROW_INFO_JS = r"""
+const li = arguments[0];
+const q = s => li.querySelector(s);
+const txt = el => el ? el.textContent.replace(/\s+/g, ' ').trim() : '';
+const thumb = q('.ds_thum_contain');
+return {
+  bg: thumb ? [thumb.style.backgroundImage, thumb.getAttribute('data-bg')].join(' ') : '',
+  name: txt(q('.ds_post_body_name_small')),
+  age: txt(q('.last_login_message_small')),
+  appeal: txt(q('.ds_appeal_child_textBox')),
+};
+"""
+
+
+def _foot_log_path(name):
+  safe = re.sub(r'[\\/:*?"<>|\s]', "_", name or "").strip("._") or "_unknown"
+  return os.path.join(HAPPY_FOOT_LOG_DIR, f"{safe}.json")
+
+
+def load_foot_log(name):
+  """キャラの足跡帳 {相手キー: 最後に足跡を付けた時刻(epoch秒)} を読む。期間切れは捨てる。"""
+  try:
+    with open(_foot_log_path(name), encoding="utf-8") as f:
+      data = json.load(f)
+  except FileNotFoundError:
+    return {}
+  except Exception as e:
+    print(f"[足跡帳] {name}: 読み込みに失敗したので空から始めます: {type(e).__name__}: {e}")
+    return {}
+  cutoff = time.time() - HAPPY_FOOT_REVISIT_DAYS * 86400
+  return {k: t for k, t in (data or {}).items() if isinstance(t, (int, float)) and t >= cutoff}
+
+
+def save_foot_log(name, log):
+  """足跡帳を書き込む（途中で落ちても壊れないよう、一時ファイルに書いてから置き換える）。"""
+  try:
+    os.makedirs(HAPPY_FOOT_LOG_DIR, exist_ok=True)
+    path = _foot_log_path(name)
+    tmp = f"{path}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+      json.dump(log, f, ensure_ascii=False, indent=0)
+    os.replace(tmp, path)
+  except Exception as e:
+    print(f"[足跡帳] {name}: 書き込みに失敗（足跡付けは続行）: {type(e).__name__}: {e}")
+
+
+def foot_row_keys(driver, row):
+  """プロフ一覧の1行から、相手を見分けるキーを作る。
+
+  一覧のリンクは「上から何番目か」(idx=N) しか持っていないので、行の中身で見分ける:
+    - img: プロフ画像のファイル名（例 251010-1422376394）。画像を変えない限り同じ
+    - txt: 名前＋年代・地域＋自己紹介の書き出し（画像なしの人・画像を変えた人用）
+  どちらか一方でも足跡帳に載っていれば「足跡済み」とみなす。
+  """
+  try:
+    info = driver.execute_script(_FOOT_ROW_INFO_JS, row) or {}
+  except Exception:
+    return []
+  keys = []
+  m = re.search(r"pict\.happymail\.co\.jp/\S*?/([^/\s\"')]+?)\.(?:jpe?g|png|gif|webp)", info.get("bg") or "")
+  if m:
+    keys.append(f"img:{m.group(1)}")
+  if info.get("name"):
+    keys.append("txt:" + "|".join([info["name"], info.get("age") or "", (info.get("appeal") or "")[:40]]))
+  return keys
+
+
 def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, type_cnt):
+  """プロフ一覧から mf_cnt 人に足跡を付ける。実際に足跡を付けた人数を返す。"""
+  done_cnt = 0   # 実際にプロフを開いた（足跡を付けた）人数
   pc = is_pc_mode(driver)
   # 毎回トップを経由しない（左メニューの「プロフ一覧検索」はどのページにもある）。
   # URL を直接開く移動はしない。
@@ -3069,11 +3182,15 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
   # この周で足跡を付けた相手。一覧が再読込されてインデックスがずれても
   # 同じ人を二度処理しないよう名前でも記録する。
   footprinted_names = []
+  # 周をまたいだ記録（足跡帳）。HAPPY_FOOT_REVISIT_DAYS 日以内に足跡を付けた相手は飛ばす
+  foot_log = load_foot_log(name)
+  foot_log_skip_cnt = 0   # 足跡帳に載っていて飛ばした人数（続いた分）
+  click_fail_cnt = 0      # プロフを押せなかった回数
   # num = random.randint(8)
   nav_flug = nav_item_click("プロフ検索", driver, wait)
   if not nav_flug:
     print(f"{name} :プロフ検索に移動できないため、足跡付けをやめます")
-    return
+    return done_cnt
     # print(driver.current_url)
     # print(f"{name} {login_id} {password}  でログインします")
     # login_flug = login(name, login_id, password, driver, wait,)
@@ -3088,7 +3205,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     # nav_flug = nav_item_click("プロフ検索", driver, wait)
     # return
   print(f"{mf_cnt}件足あと {type_cnt}件タイプ付けします")
-  for i in range(mf_cnt):
+  while done_cnt < mf_cnt:
     # 足跡1件ごとに待機時間を引き直す（周内で同じ間隔が続くと機械的に見えるため）
     wait_time = random.uniform(wait_min, wait_max)
     catch_warning_screen(driver)
@@ -3133,7 +3250,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       login_users_wait_cnt += 1
       if login_users_wait_cnt == 3:
         print(f"{name}: プロフ一覧のユーザーを取得できませんでした（表示形式を確認してください）")
-        return
+        return done_cnt
     # user_icon は前の周から引き継がれるのに login_users は毎周取り直すため、
     # 足跡を付けた分だけ user_icon が進むと一覧の件数を超えて IndexError になる。
     # 足りなければ下までスクロールして読み込み、それでも足りなければ打ち切る。
@@ -3144,7 +3261,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
       if len(login_users) <= user_icon:
         print(f"{name}: 候補を使い切りました（{user_icon}人目 / 一覧{len(login_users)}件）")
-        return
+        return done_cnt
     name_field = login_users[user_icon].find_element(By.CLASS_NAME, value="ds_post_body_name_small")
     user_name = name_field.text
     mail_icon = name_field.find_elements(By.TAG_NAME, value="img")
@@ -3167,7 +3284,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
           wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
         time.sleep(wait_time)
         print("送信履歴のあるユーザーが5回続きました")
-        return
+        return done_cnt
       # user_icon を進めた直後なので、一覧の件数を超えていないか確認する
       if len(login_users) <= user_icon:
         human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
@@ -3176,10 +3293,13 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
         login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
         if len(login_users) <= user_icon:
           print(f"{name}: 候補を使い切りました（{user_icon}人目 / 一覧{len(login_users)}件）")
-          return
+          return done_cnt
       name_field = login_users[user_icon].find_element(By.CLASS_NAME, value="ds_post_body_name_small")
       user_name = name_field.text
       mail_icon = name_field.find_elements(By.TAG_NAME, value="img")
+    # 「5つ続いたら」なので、メールアイコンの無い行に来たら数え直す
+    # （足跡帳で一覧の奥まで見るようになり、通算で数えると早々に打ち切られるため）
+    mail_icon_cnt = 0
     # user_icon を進めた結果リストを超えることがあるので、ここで一覧を取り直す
     if len(login_users) <= user_icon:
       human_scroll_to_bottom(driver)  # 一覧の続きを読み込ませる（ホイールで下まで）
@@ -3188,7 +3308,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       login_users = driver.find_elements(By.CLASS_NAME, value="ds_user_post_link_item_r")
       if len(login_users) <= user_icon:
         print(f"{name}: 候補を使い切りました（{user_icon}人目）")
-        return
+        return done_cnt
     candidate_footprint = login_users[user_icon]
     while "ds_ribbon" in candidate_footprint.get_attribute("class"):
       # print(f"✅ {user_name} 確認済み")
@@ -3206,7 +3326,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
 
       if len(login_users) <= user_icon:
         print(f"{name}: ユーザーが見つかりません（{user_icon}人目 / 一覧{len(login_users)}件）")
-        return
+        return done_cnt
 
       candidate_footprint = login_users[user_icon]
       name_field = login_users[user_icon].find_element(By.CLASS_NAME, value="ds_post_body_name_small")
@@ -3217,6 +3337,18 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
       print(f"{name}:足跡済みのためスキップ {user_name}")
       user_icon += 1
       continue
+    # 足跡帳（周をまたいだ記録）に載っている相手も飛ばす。飛ばすだけなので件数(done_cnt)は減らない
+    row_keys = foot_row_keys(driver, candidate_footprint)
+    if any(k in foot_log for k in row_keys):
+      foot_log_skip_cnt += 1
+      if foot_log_skip_cnt >= HAPPY_FOOT_LOG_SKIP_LIMIT:
+        print(f"{name}: 足跡帳に載っている相手が{foot_log_skip_cnt}人続いたので、この周の足跡付けは終わります")
+        return done_cnt
+      user_icon += 1
+      continue
+    if foot_log_skip_cnt:
+      print(f"{name}: {HAPPY_FOOT_REVISIT_DAYS}日以内に足跡を付けた相手を{foot_log_skip_cnt}人飛ばしました")
+      foot_log_skip_cnt = 0
     human_scroll_into_view(driver, candidate_footprint)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(wait_time)
@@ -3224,7 +3356,21 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     # CDP で実際のマウス操作を再現してクリックする（JS クリックは isTrusted:false で Bot 判定されるため）。
     # 絞り込みバー(filter_wrapper)に遮られた場合は human_click 内でフォールバックする。
     target_link = candidate_footprint.find_element(By.TAG_NAME, "a")
-    human_click(driver, target_link)
+    if not human_click(driver, target_link):
+      # 押せなかった＝プロフは開いていない（一覧のまま）。この人は飛ばして次へ
+      click_fail_cnt += 1
+      if click_fail_cnt >= 3:
+        print(f"{name}: プロフを押せないことが3回あったので、この周の足跡付けは終わります")
+        return done_cnt
+      print(f"{name}: {user_name} のプロフを押せなかったので次の相手へ進みます")
+      user_icon += 1
+      continue
+    # ここで足跡が付く。足跡帳に記録してすぐ保存する（この後で落ちても記録が残るように）
+    done_cnt += 1
+    _ts = time.time()
+    for _k in row_keys:
+      foot_log[_k] = _ts
+    save_foot_log(name, foot_log)
     wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     time.sleep(wait_time)
     catch_warning_screen(driver)
@@ -3285,7 +3431,7 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     if need_back_to_list:
       if not nav_item_click("プロフ検索", driver, wait):
         print(f"{name}: プロフ一覧に戻れないため足跡付けを終了します")
-        return
+        return done_cnt
       time.sleep(wait_time)
     # 次の相手へ進める。これが無いと毎回 login_users[user_icon] が同じ人を指し、
     # 同一ユーザーに何度も足跡を付けてしまう（実ログで「り」に5回連続）。
@@ -3416,7 +3562,8 @@ def mutidriver_make_footprints(name,login_id, password, driver,wait, mf_cnt, typ
     #   wait.until(lambda driver: driver.execute_script('return document.readyState') == 'complete')
     #   time.sleep(1)
     #   catch_warning_screen(driver)
-  
+  return done_cnt
+
 
 def make_footprints(name, happymail_id, happymail_pass, driver, wait, foot_count):
   wait_time = random.uniform(2, 5)
