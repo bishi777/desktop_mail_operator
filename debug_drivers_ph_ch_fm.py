@@ -78,13 +78,15 @@ def ensure_target_stealth(driver):
 # トップの URL は UA に合わせて happymail.hm_url(driver, "mbmenu.php") で作る。
 # PC の UA なら PC 版 (/app/html/)、iPhone 等の UA ならスマホ版 (/sp/app/html/)。
 HAPPY_RETURN_CHECK_CNT = 10      # 新着メール確認のループ上限
-HAPPY_MATCHING_CNT = 2           # マッチング返しのチェック件数
-HAPPY_REPLY_TOTAL_LIMIT = 2      # タイプ返し＋足跡返しの1ループ合計上限
-HAPPY_REPLY_DAILY_LIMIT = 50     # タイプ返し＋足跡返しの1日合計上限（キャラごと）
-HAPPY_TYPE_CNT = 2               # タイプ返しの上限（合計上限で頭打ちになる）
-HAPPY_RETURN_FOOT_CNT = 2        # 足跡返しの上限（合計上限から差し引かれる）
-HAPPY_MATCHING_DAILY_LIMIT = 30  # マッチング返しの1日上限
-HAPPY_RETURNFOOT_DAILY_LIMIT = 30  # 足跡返しの1日上限
+HAPPY_TYPE_CNT = 2               # タイプ返しの1回あたり件数（1日の上限はなし。本人の指示 2026-12-18）
+HAPPY_MATCHING_CNT = 2           # マッチング返しの1回あたり上限
+HAPPY_RETURN_FOOT_CNT = 2        # 足跡返しの1回あたり上限
+HAPPY_MF_ROLL_LIMIT = 2          # マッチング返し＋足跡返しの1回あたり合計上限
+# マッチング返し＋足跡返しの1日合計上限（キャラごと）。タイプ返しは数えない。
+# 以前の「マッチング返し30件・足跡返し30件」は呼び出し側が本日の実績を毎回 0 で
+# 渡していて効いておらず、マッチング返しは事実上上限なしだった。
+# まずは合わせて40件で様子見（本人の指示 2026-12-18）。
+HAPPY_MF_DAILY_LIMIT = 40
 # タイプ返し・足跡返しの実行間隔。1ループ=約10分なので 2 で約20分おき。
 HAPPY_REPLY_EVERY_N_ROLL = 2
 # 足跡付けの1日予算（キャラごと）。従来は毎ループ9〜14件で1日最大1000件超に
@@ -118,7 +120,7 @@ def parse_port():
     return getattr(settings, "pcmax_ch_port", None)
 
 def happy_daily_used(daily_counter, name, today):
-  """キャラ name の本日分のタイプ返し＋足跡返し送信数を返す。日付が変わっていたらリセットする。"""
+  """日次カウンタ daily_counter のキャラ name の本日分の件数を返す。日付が変わっていたらリセットする。"""
   rec = daily_counter.get(name)
   if rec is None or rec["date"] != today:
     rec = {"date": today, "count": 0}
@@ -170,21 +172,6 @@ def notify_happy_warning_once(handle, tab_no, tab_total, warning_text, url, mail
     return False
 
 
-def count_reply_result(result):
-  """return_footpoint() の戻り値から タイプ返し＋足跡返し の実績件数を取り出す。
-
-  戻り値は [matching_counted, type_counted, return_cnt, ...] のリストだが、
-  途中 return で int が返るパスもあるため防御的に扱う。
-  """
-  if isinstance(result, (list, tuple)):
-    type_counted = result[1] if len(result) > 1 else 0
-    return_cnt = result[2] if len(result) > 2 else 0
-    return (type_counted or 0) + (return_cnt or 0)
-  if isinstance(result, int):
-    return result
-  return 0
-
-
 def split_reply_result(result):
   """return_footpoint() の戻り値を (マッチング返し, タイプ返し, 足跡返し) の件数に分ける（進捗報告用）。"""
   if isinstance(result, (list, tuple)):
@@ -233,7 +220,7 @@ def order_happy_steps(steps):
   return steps
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_daily_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_mf_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
   """ハッピーメールのタブを巡回して メールチェック・タイプ返し/足跡返し・タイプ付け/足跡付け を行う。
 
   タブごとに、まずトップでキャラ名を読み、3つの処理を毎回シャッフルした順番で行う。
@@ -246,7 +233,8 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
   タイプ返し・マッチング返し・足跡返しは happymail.return_footpoint() が内包しており、
   タイプ付け・足跡付けは happymail.mutidriver_make_footprints() が担当する。
 
-  happy_daily_counter: キャラごとのタイプ返し＋足跡返しの日次実績 {name: {"date", "count"}}。
+  happy_mf_counter: キャラごとのマッチング返し＋足跡返しの日次実績 {name: {"date", "count"}}。
+                    1日の上限 HAPPY_MF_DAILY_LIMIT の判定に使う（タイプ返しは数えない）。
                        呼び出し元で保持し、日付が変わると自動的にリセットされる。
   happy_report: 6時間進捗報告の集計 {name: {項目: 件数, "check_date": ...}}。
                 呼び出し元で保持し、締めのたびにリセットされる。
@@ -372,44 +360,48 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
         traceback.print_exc()
 
     # --- タイプ返し / マッチング返し / 足跡返し ---
-    # 約20分おき（1ループ=約10分なので HAPPY_REPLY_EVERY_N_ROLL 回に1回）に実行し、
-    # タイプ返し＋足跡返しの合計が1日 HAPPY_REPLY_DAILY_LIMIT 件を超えないようにする。
+    # 約20分おき（1ループ=約10分なので HAPPY_REPLY_EVERY_N_ROLL 回に1回）に実行する。
+    # 1日の上限は マッチング返し＋足跡返し の合計 HAPPY_MF_DAILY_LIMIT 件（キャラごと）だけ。
+    # タイプ返しは1日の上限なし（1回 HAPPY_TYPE_CNT 件まで）で、マッチング・足跡が
+    # 上限に達した後も続ける。
     def _step_reply():
       today = now.date()
-      used = happy_daily_used(happy_daily_counter, name, today)
-      remaining = HAPPY_REPLY_DAILY_LIMIT - used
       if roll_cnt % HAPPY_REPLY_EVERY_N_ROLL != 0:
-        print(f"[happy] タイプ返し・足跡返しスキップ (roll_cnt={roll_cnt} / {HAPPY_REPLY_EVERY_N_ROLL}回に1回)")
-      elif remaining <= 0:
-        print(f"[happy] {name} 本日のタイプ返し・足跡返しは上限{HAPPY_REPLY_DAILY_LIMIT}件に達しました (実績{used}件)")
-      else:
-        # 1ループ上限と本日の残枠の小さい方を今回の合計上限にする
-        total_limit = min(HAPPY_REPLY_TOTAL_LIMIT, remaining)
-        send_cnt = total_limit
-        try:
-          print(f"🏃‍♀️[happy] タイプ返し・足跡返し開始 今回上限:{total_limit}件 本日{used}/{HAPPY_REPLY_DAILY_LIMIT}件")
-          result = happymail.return_footpoint(
-            name, driver, wait, return_foot_message,
-            HAPPY_MATCHING_CNT, HAPPY_TYPE_CNT, HAPPY_RETURN_FOOT_CNT,
-            return_foot_img, fst_message,
-            HAPPY_MATCHING_DAILY_LIMIT, HAPPY_RETURNFOOT_DAILY_LIMIT,
-            0, 0, send_cnt,
-            total_limit=total_limit,
-            age_pattern=happymail.AGE_PATTERN_UNDER_35,
-          )
-          sent = count_reply_result(result)
-          happy_daily_add(happy_daily_counter, name, today, sent)
-          matching_n, type_n, foot_n = split_reply_result(result)
-          stats["matching_return"] += matching_n
-          stats["type_return"] += type_n
-          stats["foot_return"] += foot_n
-          happy_daily_add(happy_reply_counters["matching"], name, today, matching_n)
-          happy_daily_add(happy_reply_counters["type"], name, today, type_n)
-          happy_daily_add(happy_reply_counters["foot"], name, today, foot_n)
-          print(f"[happy] タイプ返し・足跡返し終了 今回{sent}件 / 本日{happy_daily_used(happy_daily_counter, name, today)}件🏃‍♀️")
-        except Exception as e:
-          print(f"[happy] {name}❌ タイプ返し・足跡返しでエラー: {type(e).__name__}: {e}")
-          traceback.print_exc()
+        print(f"[happy] 返信系スキップ (roll_cnt={roll_cnt} / {HAPPY_REPLY_EVERY_N_ROLL}回に1回)")
+        return
+      used = happy_daily_used(happy_mf_counter, name, today)
+      # 1回あたりの上限と本日の残枠の小さい方を、今回のマッチング返し＋足跡返しの上限にする
+      mf_this_roll = max(0, min(HAPPY_MF_ROLL_LIMIT, HAPPY_MF_DAILY_LIMIT - used))
+      if mf_this_roll <= 0:
+        print(f"[happy] {name} 本日のマッチング返し・足跡返しは上限{HAPPY_MF_DAILY_LIMIT}件に達しました"
+              f" (実績{used}件) — タイプ返しだけ行います")
+      try:
+        print(f"🏃‍♀️[happy] 返信系開始 タイプ返し{HAPPY_TYPE_CNT}件まで / "
+              f"マッチング返し＋足跡返し 今回{mf_this_roll}件まで（本日{used}/{HAPPY_MF_DAILY_LIMIT}件）")
+        # send_cnt(=mf_this_roll) は return_footpoint の中で「マッチング返し＋足跡返し」の
+        # 合計の打ち切りに使われる。0 ならマッチング返しも足跡返しもせずタイプ返しだけで戻る。
+        # total_limit は渡さない（渡すとタイプ返しの件数が足跡返しの枠から引かれる）。
+        result = happymail.return_footpoint(
+          name, driver, wait, return_foot_message,
+          min(HAPPY_MATCHING_CNT, mf_this_roll), HAPPY_TYPE_CNT, min(HAPPY_RETURN_FOOT_CNT, mf_this_roll),
+          return_foot_img, fst_message,
+          HAPPY_MF_DAILY_LIMIT, HAPPY_MF_DAILY_LIMIT,
+          used, used, mf_this_roll,
+          age_pattern=happymail.AGE_PATTERN_UNDER_35,
+        )
+        matching_n, type_n, foot_n = split_reply_result(result)
+        happy_daily_add(happy_mf_counter, name, today, matching_n + foot_n)
+        stats["matching_return"] += matching_n
+        stats["type_return"] += type_n
+        stats["foot_return"] += foot_n
+        happy_daily_add(happy_reply_counters["matching"], name, today, matching_n)
+        happy_daily_add(happy_reply_counters["type"], name, today, type_n)
+        happy_daily_add(happy_reply_counters["foot"], name, today, foot_n)
+        print(f"[happy] 返信系終了 タイプ返し{type_n}件 / マッチング返し{matching_n}件 / 足跡返し{foot_n}件"
+              f"（マッチング＋足跡 本日{happy_daily_used(happy_mf_counter, name, today)}/{HAPPY_MF_DAILY_LIMIT}件）🏃‍♀️")
+      except Exception as e:
+        print(f"[happy] {name}❌ 返信系でエラー: {type(e).__name__}: {e}")
+        traceback.print_exc()
 
     # --- タイプ付け / 足跡付け ---
     # 6〜22時台だけ毎周実行する（深夜 0〜5時台はやらない。本人の指示 2026-12-15）。
@@ -626,8 +618,8 @@ def main_syori():
   start_time = datetime.now()
   active_chara_list = []
   last_post_slot = {}  # キャラごとの最終投稿スロット {name: (date, slot_idx)}
-  # ハッピーメールのタイプ返し＋足跡返しの日次カウンタ {name: {"date": date, "count": int}}
-  happy_daily_counter = {}
+  # ハッピーメールのマッチング返し＋足跡返しの日次カウンタ {name: {"date": date, "count": int}}
+  happy_mf_counter = {}
   # 足跡付けの日次カウンタ（キャラごと・予算制用）{name: {"date", "count"}}
   happy_foot_counter = {}
   # 返信の種類別の日次カウンタ（BANリスクスコアの内訳表示用）
@@ -992,7 +984,7 @@ def main_syori():
       happy_rest_until = None
       print("😴[happy] 休憩終了 — 返信系・足跡付けも再開します")
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_daily_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_mf_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()

@@ -2618,6 +2618,7 @@ def return_type(name, wait, wait_time, driver, user_name_list, duplication_user,
 def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type_cnt, return_foot_cnt, return_foot_img, fst_message, matching_daily_limit, daily_limit, oneday_total_match, oneday_total_returnfoot, send_cnt, total_limit=None, age_pattern=None):
   """タイプ返し → マッチング返し → 足跡返し をまとめて実行する。
 
+  send_cnt: マッチング返し＋足跡返しの今回の合計上限。0 ならタイプ返しだけ行って戻る。
   total_limit: タイプ返しと足跡返しの合計上限。指定するとタイプ返しの実績件数を
                足跡返しの上限から差し引く（None なら従来どおり個別上限のみ）。
   age_pattern: 年齢フィルタの正規表現。None なら従来どおり 10代後半〜20代のみ。
@@ -2667,7 +2668,8 @@ def return_footpoint(name, driver, wait, return_foot_message, matching_cnt, type
   # マッチング返し
   matching_counted = 0
   matching_limit_flug = True
-  if matching_daily_limit >= oneday_total_match:
+  # 今回の枠が 0 件ならマッチングのタブ自体を開かない（return_matching は件数 0 でもタブを押すため）
+  if matching_cnt > 0 and send_cnt > 0 and matching_daily_limit >= oneday_total_match:
     try:
       print(f"マッチングリストチェック...")
       matching_counted, matching_limit_flug, send_users= return_matching(name, wait, wait_time, driver, user_name_list, duplication_user, fst_message, image_path, matching_cnt, matching_daily_limit, oneday_total_match, send_cnt)     
