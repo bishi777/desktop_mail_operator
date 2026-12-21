@@ -407,7 +407,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     if not chara:
       print(f"[happy] キャラデータに {name} が見つかりません（タブをスキップ）")
       continue
-    print(f"~~~~~~~~~~~[happy] {name}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")
+    print(f"~~~~~~~~~~~ハッピーメール:{name}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")
     stats = happy_report.setdefault(name, dict({k: 0 for k in HAPPY_METRIC_KEYS}, check_date=None))
 
     login_id = chara["login_id"]
@@ -862,7 +862,7 @@ def main_syori():
           #   func.send_error("", f"リンクルチェックメール、足跡がえしの処理中に再ログインしました")
         name_on_pcmax = name_on_pcmax[0].text
         now = datetime.now()
-        print(f"~~~~~~~~~~~{idx+1}キャラ目:{name_on_pcmax}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")  
+        print(f"~~~~~~~~~~~PCMAX:{name_on_pcmax}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")  
       except Exception as e:
         print(f"~~~~~❌ ログインの操作でエラー: {e}")
         traceback.print_exc()
