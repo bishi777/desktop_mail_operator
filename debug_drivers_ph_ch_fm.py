@@ -2,6 +2,7 @@ from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
 import time
+import json
 from widget import func, pcmax_2, happymail, progress_report, ban_risk
 import settings
 import random
@@ -79,14 +80,26 @@ def ensure_target_stealth(driver):
 # PC の UA なら PC 版 (/app/html/)、iPhone 等の UA ならスマホ版 (/sp/app/html/)。
 HAPPY_RETURN_CHECK_CNT = 10      # 新着メール確認のループ上限
 HAPPY_TYPE_CNT = 2               # タイプ返しの1回あたり件数（1日の上限はなし。本人の指示 2026-12-18）
-HAPPY_MATCHING_CNT = 2           # マッチング返しの1回あたり上限
-HAPPY_RETURN_FOOT_CNT = 2        # 足跡返しの1回あたり上限
-HAPPY_MF_ROLL_LIMIT = 2          # マッチング返し＋足跡返しの1回あたり合計上限
-# マッチング返し＋足跡返しの1日合計上限（キャラごと）。タイプ返しは数えない。
-# 以前の「マッチング返し30件・足跡返し30件」は呼び出し側が本日の実績を毎回 0 で
-# 渡していて効いておらず、マッチング返しは事実上上限なしだった。
-# まずは合わせて40件で様子見（本人の指示 2026-12-18）。
-HAPPY_MF_DAILY_LIMIT = 40
+HAPPY_MATCHING_CNT = 2           # マッチング返しの1回あたり上限（実際は HAPPY_MF_ROLL_LIMIT で1件に絞られる）
+HAPPY_RETURN_FOOT_CNT = 2        # 足跡返しの1回あたり上限（同上）
+# --- マッチング返し＋足跡返しの送信ルール（キャラごと。タイプ返しは数えない。本人の指示 2026-12-21）---
+#   ・送ってよいのは 6:00〜9:00 と 19:00〜22:00 の時間帯だけ。各時間帯2件まで、1日合計4件まで
+#   ・1件送ったら、次の1件まで最低2時間あける（なので1回の返信系で送るのは1件まで）
+# 時間帯の終わりは含まない（9:00 ちょうど以降・22:00 ちょうど以降は送らない）。
+# 返信系は約20分おきなので、時間帯の最初の1時間で1件目を送れないと2件目は2時間あけられず、
+# その時間帯は1件で終わる（残りを次の時間帯へ繰り越すことはしない）。
+# 時間帯の外・枠を使い切った後・2時間たっていない間も、タイプ返しは今までどおり行う。
+# プロセスを再起動しても「2時間あける」「1日4件」が崩れないよう、送った時刻は
+# キャラ名ごとのファイル（HAPPY_MF_LOG_DIR）に残して、そこから判定する。
+HAPPY_MF_WINDOWS = ((6, 9), (19, 22))  # (開始時, 終了時)。終了時は含まない
+HAPPY_MF_WINDOW_LIMIT = 2              # 1つの時間帯で送ってよい件数
+HAPPY_MF_DAILY_LIMIT = 4               # 1日の合計上限
+HAPPY_MF_MIN_GAP_SEC = 2 * 3600        # 1件送ってから次の1件までの最低間隔
+HAPPY_MF_ROLL_LIMIT = 1                # 1回の返信系で送る上限
+# 毎日ぴったり 6:00 / 19:00 に1件目が出ないよう、時間帯の開始をキャラ・日・時間帯ごとに
+# 0〜この分数だけ遅らせる。大きくすると2件目が時間帯に収まりにくくなるので控えめにする。
+HAPPY_MF_START_JITTER_MIN = 15
+HAPPY_MF_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "happy_mf_log")
 # タイプ返し・足跡返しの実行間隔。1ループ=約10分なので 2 で約20分おき。
 HAPPY_REPLY_EVERY_N_ROLL = 2
 # 足跡付けの1日予算（キャラごと）。従来は毎ループ9〜14件で1日最大1000件超に
@@ -132,6 +145,95 @@ def happy_daily_add(daily_counter, name, today, n):
   """キャラ name の本日分の送信数に n 件を加算する。"""
   happy_daily_used(daily_counter, name, today)  # 日付リセットを先に通す
   daily_counter[name]["count"] += n
+
+
+# --- マッチング返し＋足跡返しの送信記録（キャラ名ごとのファイル）---
+def _mf_log_path(name):
+  safe = re.sub(r'[\\/:*?"<>|\s]', "_", name or "").strip("._") or "_unknown"
+  return os.path.join(HAPPY_MF_LOG_DIR, f"{safe}.json")
+
+
+def load_mf_sends(name):
+  """キャラ name のマッチング返し・足跡返しを送った時刻（epoch秒）のリストを古い順で返す。
+
+  判定に要るのは今日の件数と直前の送信時刻だけなので、2日より前の記録は捨てる。
+  """
+  try:
+    with open(_mf_log_path(name), encoding="utf-8") as f:
+      data = json.load(f)
+  except FileNotFoundError:
+    return []
+  except Exception as e:
+    print(f"[happy] {name}: マッチング返し・足跡返しの送信記録を読めないので空として扱います: {type(e).__name__}: {e}")
+    return []
+  sends = data.get("sends") if isinstance(data, dict) else None
+  cutoff = time.time() - 2 * 86400
+  return sorted(t for t in (sends or []) if isinstance(t, (int, float)) and t >= cutoff)
+
+
+def record_mf_sends(name, n, ts=None):
+  """キャラ name がマッチング返し・足跡返しを n 件送ったことを記録する（n<=0 なら何もしない）。"""
+  if n <= 0:
+    return
+  sends = load_mf_sends(name) + [ts if ts is not None else time.time()] * n
+  try:
+    os.makedirs(HAPPY_MF_LOG_DIR, exist_ok=True)
+    path = _mf_log_path(name)
+    tmp = f"{path}.tmp"  # 途中で落ちても壊れないよう、一時ファイルに書いてから置き換える
+    with open(tmp, "w", encoding="utf-8") as f:
+      json.dump({"sends": sends}, f)
+    os.replace(tmp, path)
+  except Exception as e:
+    print(f"[happy] {name}: マッチング返し・足跡返しの送信記録を書けませんでした: {type(e).__name__}: {e}")
+
+
+def happy_mf_window(now):
+  """now が入っている送信時間帯を (番号, 開始, 終了) で返す。時間帯の外なら None。"""
+  for idx, (h_start, h_end) in enumerate(HAPPY_MF_WINDOWS):
+    start = now.replace(hour=h_start, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=h_end, minute=0, second=0, microsecond=0)
+    if start <= now < end:
+      return idx, start, end
+  return None
+
+
+def happy_mf_open_at(name, start, idx):
+  """時間帯の開始 start を、キャラ・日・時間帯ごとに決まった 0〜HAPPY_MF_START_JITTER_MIN 分だけ遅らせた時刻。
+
+  同じ日のうちは何度呼んでも（再起動しても）同じ値になる。
+  """
+  rng = random.Random(f"{name}|{start.date().isoformat()}|{idx}")
+  return start + timedelta(minutes=rng.uniform(0, HAPPY_MF_START_JITTER_MIN))
+
+
+def happy_mf_allowance(name, now, sends):
+  """今回の返信系でマッチング返し＋足跡返しを送ってよい件数（0 か 1）と、その理由を返す。
+
+  sends: これまでに送った時刻（epoch秒）のリスト（load_mf_sends の戻り値）。
+  """
+  times = sorted(datetime.fromtimestamp(t) for t in sends)
+  today_times = [t for t in times if t.date() == now.date()]
+  if len(today_times) >= HAPPY_MF_DAILY_LIMIT:
+    return 0, f"本日の上限{HAPPY_MF_DAILY_LIMIT}件に達しています"
+  window = happy_mf_window(now)
+  if window is None:
+    hours = "・".join(f"{a}〜{b}時" for a, b in HAPPY_MF_WINDOWS)
+    return 0, f"送信時間帯（{hours}）の外です"
+  idx, start, end = window
+  in_window = [t for t in today_times if start <= t < end]
+  if len(in_window) >= HAPPY_MF_WINDOW_LIMIT:
+    return 0, f"この時間帯はもう{HAPPY_MF_WINDOW_LIMIT}件送りました"
+  open_at = happy_mf_open_at(name, start, idx)
+  if now < open_at:
+    return 0, f"この時間帯は {open_at:%H:%M} からです"
+  if times:
+    next_ok = times[-1] + timedelta(seconds=HAPPY_MF_MIN_GAP_SEC)
+    if now < next_ok:
+      return 0, f"前回（{times[-1]:%H:%M}）から2時間あけるため {next_ok:%H:%M} まで待ちます"
+  n = min(HAPPY_MF_ROLL_LIMIT,
+          HAPPY_MF_WINDOW_LIMIT - len(in_window),
+          HAPPY_MF_DAILY_LIMIT - len(today_times))
+  return n, "送信できます"
 
 
 # --- 警告画面（「この登録は利用できません」等）の通知 ----------------------
@@ -220,7 +322,7 @@ def order_happy_steps(steps):
   return steps
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_mf_counter, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
   """ハッピーメールのタブを巡回して メールチェック・タイプ返し/足跡返し・タイプ付け/足跡付け を行う。
 
   タブごとに、まずトップでキャラ名を読み、3つの処理を毎回シャッフルした順番で行う。
@@ -233,9 +335,8 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
   タイプ返し・マッチング返し・足跡返しは happymail.return_footpoint() が内包しており、
   タイプ付け・足跡付けは happymail.mutidriver_make_footprints() が担当する。
 
-  happy_mf_counter: キャラごとのマッチング返し＋足跡返しの日次実績 {name: {"date", "count"}}。
-                    1日の上限 HAPPY_MF_DAILY_LIMIT の判定に使う（タイプ返しは数えない）。
-                       呼び出し元で保持し、日付が変わると自動的にリセットされる。
+  マッチング返し＋足跡返しの時間帯・件数・間隔の判定は、キャラ名ごとの送信記録ファイル
+  （HAPPY_MF_LOG_DIR。load_mf_sends / record_mf_sends）で行う。
   happy_report: 6時間進捗報告の集計 {name: {項目: 件数, "check_date": ...}}。
                 呼び出し元で保持し、締めのたびにリセットされる。
   happy_reply_counters: 返信の種類別の日次実績 {"matching"|"type"|"foot": {name: {"date", "count"}}}。
@@ -361,20 +462,22 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
 
     # --- タイプ返し / マッチング返し / 足跡返し ---
     # 約20分おき（1ループ=約10分なので HAPPY_REPLY_EVERY_N_ROLL 回に1回）に実行する。
-    # 1日の上限は マッチング返し＋足跡返し の合計 HAPPY_MF_DAILY_LIMIT 件（キャラごと）だけ。
-    # タイプ返しは1日の上限なし（1回 HAPPY_TYPE_CNT 件まで）で、マッチング・足跡が
-    # 上限に達した後も続ける。
+    # マッチング返し＋足跡返しは HAPPY_MF_WINDOWS の時間帯に、各時間帯2件・1日4件まで、
+    # 1件ごとに2時間あけて送る（happy_mf_allowance で判定）。
+    # タイプ返しは時間帯・1日の上限なし（1回 HAPPY_TYPE_CNT 件まで）で、毎回行う。
     def _step_reply():
       today = now.date()
       if roll_cnt % HAPPY_REPLY_EVERY_N_ROLL != 0:
         print(f"[happy] 返信系スキップ (roll_cnt={roll_cnt} / {HAPPY_REPLY_EVERY_N_ROLL}回に1回)")
         return
-      used = happy_daily_used(happy_mf_counter, name, today)
-      # 1回あたりの上限と本日の残枠の小さい方を、今回のマッチング返し＋足跡返しの上限にする
-      mf_this_roll = max(0, min(HAPPY_MF_ROLL_LIMIT, HAPPY_MF_DAILY_LIMIT - used))
+      # now はハッピーメール巡回を始めた時刻で、後のタブほど古くなるので、時間帯と
+      # 2時間の判定は今の時刻で行う
+      mf_now = datetime.now()
+      sends = load_mf_sends(name)
+      used = sum(1 for t in sends if datetime.fromtimestamp(t).date() == mf_now.date())
+      mf_this_roll, mf_reason = happy_mf_allowance(name, mf_now, sends)
       if mf_this_roll <= 0:
-        print(f"[happy] {name} 本日のマッチング返し・足跡返しは上限{HAPPY_MF_DAILY_LIMIT}件に達しました"
-              f" (実績{used}件) — タイプ返しだけ行います")
+        print(f"[happy] {name} マッチング返し・足跡返しは今回なし（{mf_reason}）— タイプ返しだけ行います")
       try:
         print(f"🏃‍♀️[happy] 返信系開始 タイプ返し{HAPPY_TYPE_CNT}件まで / "
               f"マッチング返し＋足跡返し 今回{mf_this_roll}件まで（本日{used}/{HAPPY_MF_DAILY_LIMIT}件）")
@@ -390,7 +493,8 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
           age_pattern=happymail.AGE_PATTERN_UNDER_35,
         )
         matching_n, type_n, foot_n = split_reply_result(result)
-        happy_daily_add(happy_mf_counter, name, today, matching_n + foot_n)
+        # 送った時刻をファイルに残す（次の1件まで2時間あける判定と、時間帯・1日の件数に使う）
+        record_mf_sends(name, matching_n + foot_n)
         stats["matching_return"] += matching_n
         stats["type_return"] += type_n
         stats["foot_return"] += foot_n
@@ -398,7 +502,7 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
         happy_daily_add(happy_reply_counters["type"], name, today, type_n)
         happy_daily_add(happy_reply_counters["foot"], name, today, foot_n)
         print(f"[happy] 返信系終了 タイプ返し{type_n}件 / マッチング返し{matching_n}件 / 足跡返し{foot_n}件"
-              f"（マッチング＋足跡 本日{happy_daily_used(happy_mf_counter, name, today)}/{HAPPY_MF_DAILY_LIMIT}件）🏃‍♀️")
+              f"（マッチング＋足跡 本日{used + matching_n + foot_n}/{HAPPY_MF_DAILY_LIMIT}件）🏃‍♀️")
       except Exception as e:
         print(f"[happy] {name}❌ 返信系でエラー: {type(e).__name__}: {e}")
         traceback.print_exc()
@@ -618,8 +722,7 @@ def main_syori():
   start_time = datetime.now()
   active_chara_list = []
   last_post_slot = {}  # キャラごとの最終投稿スロット {name: (date, slot_idx)}
-  # ハッピーメールのマッチング返し＋足跡返しの日次カウンタ {name: {"date": date, "count": int}}
-  happy_mf_counter = {}
+  # ハッピーメールのマッチング返し＋足跡返しの件数・間隔はファイル（HAPPY_MF_LOG_DIR）で管理する
   # 足跡付けの日次カウンタ（キャラごと・予算制用）{name: {"date", "count"}}
   happy_foot_counter = {}
   # 返信の種類別の日次カウンタ（BANリスクスコアの内訳表示用）
@@ -984,7 +1087,7 @@ def main_syori():
       happy_rest_until = None
       print("😴[happy] 休憩終了 — 返信系・足跡付けも再開します")
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_mf_counter, happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
