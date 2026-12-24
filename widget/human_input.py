@@ -91,12 +91,26 @@ def make_driver(options, port=None, quiet=False):
 
 
 def ensure_focused(driver):
-  """CDP のマウス/キー入力が届くようにタブを前面化する。
+  """CDP のマウス/キー入力が届くように、対象タブを表に出す（裏に回っているときだけ）。
 
   対象タブがアクティブでないと Input.dispatchMouseEvent が無視される。
   他タブを触ったあとや、しばらく操作がなかったあとに起きる（9222 で実測）。
   switch_to.window で同じハンドルに入り直すと復帰する。
+
+  ただし switch_to.window と Page.bringToFront は、Mac では Chrome をアプリごと最前面に
+  出し、作業中の別のアプリから画面とキーボードを奪う（Windows は OS が奪わせないので
+  目立たない）。この関数はクリックやホイールのたびに呼ばれるので、タブが既に表
+  （visibilityState が visible）なら何もしない。
+  2026-12-24 に捨て用 Chrome 159 で確認: 表のタブには Chrome が最前面でなくても
+  クリック・ホイール・キー入力が届く。同じウィンドウの裏のタブは hidden と返る（固まらない）。
+  他のウィンドウの裏に隠れただけで hidden にならないよう、デバッグ Chrome は
+  --disable-backgrounding-occluded-windows 付きで起動する（start_debug_chrome_mac.sh / _win.bat）。
   """
+  try:
+    if driver.execute_script("return document.visibilityState") == "visible":
+      return True
+  except Exception:
+    pass  # 読めなければ従来どおり前面化する
   try:
     driver.switch_to.window(driver.current_window_handle)
     try:

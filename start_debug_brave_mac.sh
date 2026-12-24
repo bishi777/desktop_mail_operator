@@ -74,11 +74,26 @@ fi
 # プロキシ有無・キーごとにプロファイルを分ける
 PROFILE_DIR="$HOME/Library/Application Support/BraveSoftware/Brave-Browser/DebugProfile_${PORT}_${PROXY_TAG}"
 
+# --- 裏に回しても・隠れても速度を落とさない（start_debug_chrome_mac.sh と同じ）---
+# 他のウィンドウの裏・別のデスクトップ（操作スペース）・裏のタブでもページを止めたり
+# 遅くしたりしないようにする。ブラウザを前に出しておかなくても自動操作が同じ速さで
+# 進むので、その間に他の作業ができる。
+#   --disable-backgrounding-occluded-windows : 隠れたウィンドウを「非表示」扱いにしない
+#   --disable-renderer-backgrounding         : 裏のタブの処理の優先度を下げない
+#   --disable-background-timer-throttling    : 裏のタブのタイマーを間引かない
+BG_OPTS=(
+  "--disable-backgrounding-occluded-windows"
+  "--disable-renderer-backgrounding"
+  "--disable-background-timer-throttling"
+)
+
 echo "デバッグ用Braveを起動します (port: $PORT, proxy: $PROXY_TAG)"
-open -na "Brave Browser" --args \
+# -g: 起動したときに Brave を最前面に出さない（作業中のアプリから画面を奪わない）
+open -gna "Brave Browser" --args \
   --remote-debugging-port=$PORT \
   --user-data-dir="$PROFILE_DIR" \
   ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} \
+  "${BG_OPTS[@]}" \
   --disable-popup-blocking \
   --disk-cache-size=104857600 \
   --media-cache-size=52428800

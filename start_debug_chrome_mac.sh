@@ -129,11 +129,28 @@ fi
 # プロキシ有無・キーごとにプロファイルを分ける(IPとセッションの紐付け対策)
 PROFILE_DIR="$HOME/Library/Application Support/Google/Chrome/DebugProfile_${PORT}_${PROXY_TAG}"
 
+# --- 裏に回しても・隠れても速度を落とさない（start_debug_chrome_win.bat と同じ趣旨）---
+# 他のウィンドウの裏・別のデスクトップ（操作スペース）・裏のタブでも Chrome が
+# ページを止めたり遅くしたりしないようにする。これで Chrome を前に出しておかなくても
+# 自動操作が同じ速さで進むので、その間に他の作業ができる。
+#   --disable-backgrounding-occluded-windows : 隠れたウィンドウを「非表示」扱いにしない
+#   --disable-renderer-backgrounding         : 裏のタブの処理の優先度を下げない
+#   --disable-background-timer-throttling    : 裏のタブのタイマーを間引かない
+# （Windows 版の --disable-features=CalculateNativeWinOcclusion は Windows 専用なので付けない）
+# 2026-12-24 に Chrome 159 で確認: 警告バーは出ず、outerHeight-innerHeight は付けないときと同じ 87px。
+BG_OPTS=(
+  "--disable-backgrounding-occluded-windows"
+  "--disable-renderer-backgrounding"
+  "--disable-background-timer-throttling"
+)
+
 echo "デバッグ用Chromeを起動します (port: $PORT, proxy: $PROXY_TAG)"
-open -na "Google Chrome" --args \
+# -g: 起動したときに Chrome を最前面に出さない（作業中のアプリから画面を奪わない）
+open -gna "Google Chrome" --args \
   --remote-debugging-port=$PORT \
   --user-data-dir="$PROFILE_DIR" \
   ${PROXY_OPTS[@]+"${PROXY_OPTS[@]}"} \
+  "${BG_OPTS[@]}" \
   --disable-popup-blocking \
   --disk-cache-size=104857600 \
   --media-cache-size=52428800
