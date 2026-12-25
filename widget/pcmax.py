@@ -23,8 +23,6 @@ from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.events import EVENT_JOB_EXECUTED, EVENT_JOB_ERROR
 import shutil
 from selenium.common.exceptions import NoSuchElementException
-from DrissionPage import ChromiumPage
-from DrissionPage.errors import BrowserConnectError, PageDisconnectedError, ElementNotFoundError
 from widget.human_input import human_click, human_type, human_sleep
 
 

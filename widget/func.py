@@ -30,9 +30,6 @@ from stem import Signal
 from stem.control import Controller
 import psutil
 import signal
-from DrissionPage import ChromiumOptions
-from DrissionPage import Chromium, ChromiumPage
-from DrissionPage.errors import BrowserConnectError, PageDisconnectedError, ElementNotFoundError
 from urllib3.exceptions import ReadTimeoutError
 import smtplib
 from email.mime.text import MIMEText
@@ -1368,6 +1365,10 @@ def resolve_reCAPTCHA(login_url, site_key):
       return False
 
 def test_get_DrissionChromium(profile_dir=None, headless_flag=False, max_retries=3):
+  # DrissionPage はこの関数でしか使わないので、ここで読み込む
+  # （先頭で読み込むと、未インストールの環境では widget.func ごと読めなくなる）
+  from DrissionPage import ChromiumOptions, Chromium
+  from DrissionPage.errors import BrowserConnectError
   for attempt in range(max_retries):
     try:
       port = random.randint(9100, 9200)  # 🔸 各ブラウザにランダムなポートを指定
