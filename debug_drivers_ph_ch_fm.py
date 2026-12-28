@@ -111,6 +111,19 @@ HAPPY_FOOT_DAILY_BUDGET = 60
 # 表示・スコア用で、返信を止める上限ではない。
 HAPPY_EXCHANGE_DAILY_LIMIT = 50
 
+# --- PCMAX 足跡返しの1日上限（キャラごと。起動時の2つ目の引数。本人の指示 2026-12-27）---
+#   0（省略時）: 上限なし。従来どおり（fst送信キャラは 6〜24時にループ6回に1回、
+#               それ以外のキャラは 6〜23時に毎ループ）
+#   N（1以上）: 1日N件まで。送るのは PCMAX_RF_WINDOWS の時間帯だけで、N を2つの時間帯に
+#               半分ずつ割り当てる（24 なら 6〜12時 12件・18〜23時 12件）
+#   例: python debug_drivers_ph_ch_fm.py 9223 24
+# 時間帯の終わりは含まない（12:00 ちょうど以降・23:00 ちょうど以降は送らない）。
+# 時間帯の外でも、メールチェック・fst送信・足跡付けは今までどおり行う。
+# プロセスを再起動しても1日の件数が崩れないよう、送った時刻はキャラ名ごとの
+# ファイル（PCMAX_RF_LOG_DIR）に残して、そこから判定する。
+PCMAX_RF_WINDOWS = ((6, 12), (18, 23))  # (開始時, 終了時)。終了時は含まない
+PCMAX_RF_LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "pcmax_rf_log")
+
 def reset_metrics_keep_check_date(d: dict, metric_keys=None) -> dict:
     metric_keys = metric_keys or func.progress_metric_keys(func.PROGRESS_METRICS_PCMAX)
     new_d = {}
@@ -124,13 +137,17 @@ def reset_metrics_keep_check_date(d: dict, metric_keys=None) -> dict:
         new_d[name]["check_date"] = cd
     return new_d
 
-def parse_port():
+def parse_cli():
+    """起動引数を (ポート番号, PCMAX 足跡返しの1日上限) で返す。上限 0 は上限なし。"""
     p = argparse.ArgumentParser()
     p.add_argument("port", nargs="?", type=int, help="remote debugging port")
+    p.add_argument("rf_limit", nargs="?", type=int, default=0,
+                   help="PCMAX 足跡返しの1日上限（キャラごと）。0 は上限なし（既定）")
     args = p.parse_args()
-    if args.port is not None:
-        return args.port
-    return getattr(settings, "pcmax_ch_port", None)
+    if args.rf_limit < 0:
+        p.error("rf_limit は 0 以上で指定してください")
+    port = args.port if args.port is not None else getattr(settings, "pcmax_ch_port", None)
+    return port, args.rf_limit
 
 def happy_daily_used(daily_counter, name, today):
   """日次カウンタ daily_counter のキャラ name の本日分の件数を返す。日付が変わっていたらリセットする。"""
@@ -147,44 +164,123 @@ def happy_daily_add(daily_counter, name, today, n):
   daily_counter[name]["count"] += n
 
 
-# --- マッチング返し＋足跡返しの送信記録（キャラ名ごとのファイル）---
-def _mf_log_path(name):
+# --- 送信記録（キャラ名ごとのファイル）---
+# ハッピーメールのマッチング返し＋足跡返し（HAPPY_MF_LOG_DIR）と
+# PCMAX の足跡返し（PCMAX_RF_LOG_DIR）で共通に使う。
+def _send_log_path(log_dir, name):
   safe = re.sub(r'[\\/:*?"<>|\s]', "_", name or "").strip("._") or "_unknown"
-  return os.path.join(HAPPY_MF_LOG_DIR, f"{safe}.json")
+  return os.path.join(log_dir, f"{safe}.json")
 
 
-def load_mf_sends(name):
-  """キャラ name のマッチング返し・足跡返しを送った時刻（epoch秒）のリストを古い順で返す。
+def load_send_log(log_dir, name, label):
+  """キャラ name が送った時刻（epoch秒）のリストを古い順で返す。label はログ表示用。
 
   判定に要るのは今日の件数と直前の送信時刻だけなので、2日より前の記録は捨てる。
   """
   try:
-    with open(_mf_log_path(name), encoding="utf-8") as f:
+    with open(_send_log_path(log_dir, name), encoding="utf-8") as f:
       data = json.load(f)
   except FileNotFoundError:
     return []
   except Exception as e:
-    print(f"[happy] {name}: マッチング返し・足跡返しの送信記録を読めないので空として扱います: {type(e).__name__}: {e}")
+    print(f"{name}: {label}の送信記録を読めないので空として扱います: {type(e).__name__}: {e}")
     return []
   sends = data.get("sends") if isinstance(data, dict) else None
   cutoff = time.time() - 2 * 86400
   return sorted(t for t in (sends or []) if isinstance(t, (int, float)) and t >= cutoff)
 
 
-def record_mf_sends(name, n, ts=None):
-  """キャラ name がマッチング返し・足跡返しを n 件送ったことを記録する（n<=0 なら何もしない）。"""
+def record_send_log(log_dir, name, n, label, ts=None):
+  """キャラ name が n 件送ったことを記録する（n<=0 なら何もしない）。"""
   if n <= 0:
     return
-  sends = load_mf_sends(name) + [ts if ts is not None else time.time()] * n
+  sends = load_send_log(log_dir, name, label) + [ts if ts is not None else time.time()] * n
   try:
-    os.makedirs(HAPPY_MF_LOG_DIR, exist_ok=True)
-    path = _mf_log_path(name)
+    os.makedirs(log_dir, exist_ok=True)
+    path = _send_log_path(log_dir, name)
     tmp = f"{path}.tmp"  # 途中で落ちても壊れないよう、一時ファイルに書いてから置き換える
     with open(tmp, "w", encoding="utf-8") as f:
       json.dump({"sends": sends}, f)
     os.replace(tmp, path)
   except Exception as e:
-    print(f"[happy] {name}: マッチング返し・足跡返しの送信記録を書けませんでした: {type(e).__name__}: {e}")
+    print(f"{name}: {label}の送信記録を書けませんでした: {type(e).__name__}: {e}")
+
+
+def load_mf_sends(name):
+  """ハッピーメールのキャラ name がマッチング返し・足跡返しを送った時刻のリスト。"""
+  return load_send_log(HAPPY_MF_LOG_DIR, name, "[happy] マッチング返し・足跡返し")
+
+
+def record_mf_sends(name, n, ts=None):
+  """ハッピーメールのキャラ name がマッチング返し・足跡返しを n 件送ったことを記録する。"""
+  record_send_log(HAPPY_MF_LOG_DIR, name, n, "[happy] マッチング返し・足跡返し", ts)
+
+
+def pcmax_rf_window_limits(daily_limit):
+  """1日の上限を PCMAX_RF_WINDOWS の2つの時間帯に分ける（24 → (12, 12)、奇数は前の時間帯を1件多く）。"""
+  first = (daily_limit + 1) // 2
+  return (first, daily_limit - first)
+
+
+def pcmax_rf_describe(daily_limit):
+  """足跡返しの上限設定を表示用の文にする。"""
+  if daily_limit <= 0:
+    return "上限なし"
+  parts = [f"{a}〜{b}時 {lim}件"
+           for (a, b), lim in zip(PCMAX_RF_WINDOWS, pcmax_rf_window_limits(daily_limit))]
+  return f"1日{daily_limit}件（" + "・".join(parts) + "）"
+
+
+def pcmax_rf_allowance(now, sends, daily_limit, want):
+  """今回の PCMAX 足跡返しで送ってよい件数と、その理由を返す。
+
+  sends: これまでに送った時刻（epoch秒）のリスト。daily_limit: 0 なら上限なし。
+  want: 上限がなければ送る件数（従来の returnfoot_cnt）。
+  """
+  if daily_limit <= 0:
+    return want, "上限なし"
+  today_times = [t for t in (datetime.fromtimestamp(s) for s in sends) if t.date() == now.date()]
+  if len(today_times) >= daily_limit:
+    return 0, f"本日の上限{daily_limit}件に達しています"
+  for (h_start, h_end), w_limit in zip(PCMAX_RF_WINDOWS, pcmax_rf_window_limits(daily_limit)):
+    start = now.replace(hour=h_start, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=h_end, minute=0, second=0, microsecond=0)
+    if start <= now < end:
+      used = sum(1 for t in today_times if start <= t < end)
+      if used >= w_limit:
+        return 0, f"{h_start}〜{h_end}時の上限{w_limit}件に達しています"
+      n = min(want, w_limit - used, daily_limit - len(today_times))
+      return n, f"{h_start}〜{h_end}時 {used}/{w_limit}件・本日 {len(today_times)}/{daily_limit}件"
+  hours = "・".join(f"{a}〜{b}時" for a, b in PCMAX_RF_WINDOWS)
+  return 0, f"送信時間帯（{hours}）の外です"
+
+
+def run_pcmax_return_foot(name, driver, chara, return_foot_message, want, mail_img, unread_user,
+                          two_messages_flug, mail_info, rf_daily_limit, now=None):
+  """PCMAX の足跡返しを1日上限（rf_daily_limit。0 は上限なし）の範囲で行い、送った件数を返す。"""
+  label = "[PCMAX] 足跡返し"
+  limited = rf_daily_limit > 0
+  sends = load_send_log(PCMAX_RF_LOG_DIR, name, label) if limited else []
+  allow, reason = pcmax_rf_allowance(now or datetime.now(), sends, rf_daily_limit, want)
+  if allow <= 0:
+    print(f"🏃‍♀️rfメール送信なし（{reason}）")
+    return 0
+  print(f"🏃‍♀️rfメール送信開始 送信上限:{allow}" + (f"（{reason}）" if limited else ""))
+  rf_cnt = 0
+  try:
+    rf_cnt = pcmax_2.return_footmessage(name, driver, return_foot_message, allow, mail_img, unread_user, two_messages_flug, mail_info=mail_info, use_ai_intro=chara.get("rf_ai_intro_flug", True))
+    print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
+  except Exception as e:
+    print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
+    try:
+      print(driver.current_url)
+    except Exception:
+      pass
+    print(f"{name}❌ rfメール送信失敗: {type(e).__name__} → {str(e)}")
+    print(traceback.format_exc())
+  if limited:
+    record_send_log(PCMAX_RF_LOG_DIR, name, rf_cnt, label)
+  return rf_cnt
 
 
 def happy_mf_window(now):
@@ -282,11 +378,6 @@ def split_reply_result(result):
   return (0, 0, 0)
 
 
-def happy_today_total(daily_counter, today):
-  """日次カウンタ {name: {"date", "count"}} の本日分をキャラ合算で返す。"""
-  return sum(r["count"] for r in daily_counter.values() if r.get("date") == today)
-
-
 def happy_exchange_set(exchange_users, name, today):
   """キャラ name の本日やり取りした相手の集合を返す。日付が変わっていたら空にする。"""
   rec = exchange_users.get(name)
@@ -296,9 +387,90 @@ def happy_exchange_set(exchange_users, name, today):
   return rec["users"]
 
 
-def happy_exchange_total(exchange_users, today):
-  """本日やり取りしたユーザー数（キャラ合算。同じ相手でもキャラが違えば別に数える）。"""
-  return sum(len(r["users"]) for r in exchange_users.values() if r.get("date") == today)
+# --- BAN リスクスコアと休憩（キャラごと。本人の指示 2026-12-28）---
+# 以前はポート全体で1つのスコア（ポートの合計 ÷ ハッピーメール全キャラ数ぶんの予算）を出し、
+# 休憩もポート全体だったが、スコアも休憩もキャラごとにした。
+#   休憩ライン超え（> ban_risk.REST_THRESHOLD）: そのキャラだけ、メールチェック以外を休む
+#   デンジャー（>= ban_risk.DANGER_THRESHOLD）  : そのキャラだけ、ハッピーメールの操作を全部止める
+#                                                （通知メール1通。PCMAX と他のキャラは続行）
+# 休憩中のキャラはスコアを測らず、疲労点（休憩なしの連続ループ数）も数えない。
+# happy_rest: {name: {"until": datetime, "kind": "rest" | "danger"}}（プロセス内だけで保持）
+def happy_rest_state(happy_rest, name, now):
+  """キャラ name の休憩状態を返す: None（休憩なし）/ "rest" / "danger"。
+
+  休憩が明けていたら記録を消し、「休憩終了」を表示して None を返す。
+  """
+  rec = happy_rest.get(name)
+  if not rec:
+    return None
+  if now < rec["until"]:
+    return rec["kind"]
+  del happy_rest[name]
+  print(f"😴[happy] {name} 休憩終了 — 再開します")
+  return None
+
+
+def happy_score_and_rest(driver, name, env, happy_rest, happy_loops, happy_foot_counter,
+                         happy_reply_counters, happy_exchange_users, mail_info, port, now=None):
+  """キャラ name の BAN リスクスコアを出して表示し、ラインを超えていたらそのキャラを休憩に入れる。
+
+  env: そのキャラのタブで ban_risk.collect_env() した結果。
+  happy_loops: {name: 休憩なしで続いている連続ループ数}。休憩に入れば 0、入らなければ +1 する。
+  戻り値: スコアの dict
+  """
+  now = now or datetime.now()
+  today = now.date()
+  reply_breakdown = {k: happy_daily_used(c, name, today) for k, c in happy_reply_counters.items()}
+  score = ban_risk.evaluate(
+    driver,
+    foot_used=happy_daily_used(happy_foot_counter, name, today),
+    foot_budget=HAPPY_FOOT_DAILY_BUDGET,
+    msg_used=len(happy_exchange_set(happy_exchange_users, name, today)),
+    msg_limit=HAPPY_EXCHANGE_DAILY_LIMIT,
+    loops_since_rest=happy_loops.get(name, 0),
+    reply_breakdown=reply_breakdown,
+    env=env,
+  )
+  ban_risk.print_report(score, name)
+  if score["level"] == "DANGER":
+    rest_min = ban_risk.rest_minutes()
+    until = now + timedelta(minutes=rest_min)
+    happy_rest[name] = {"until": until, "kind": "danger"}
+    happy_loops[name] = 0
+    print(f"🔴[happy] {name} デンジャー休憩: {until.strftime('%H:%M')} まで（{rest_min}分）"
+          f"このキャラのハッピーメール操作を全部止めます（PCMAX と他のキャラは続行）")
+    env_parts = " | ".join(f"{lbl}={'OK' if ok else val}" for lbl, ok, val in score["env_items"])
+    body = (
+      f"BANリスクスコアがデンジャーゾーンに達しました。\n\n"
+      f"キャラ: {name}\n"
+      f"ポート: {port}\n"
+      f"総合スコア: {score['total']}（DANGER≥{ban_risk.DANGER_THRESHOLD}）\n"
+      f"足跡: {score['foot_used']}/{score['foot_budget']}件 ({score['p_foot']}pt)\n"
+      f"メール(やり取りしたユーザー): {score['msg_used']}/{score['msg_limit']}人 ({score['p_msg']}pt)\n"
+      f"返信: 足跡返し {reply_breakdown['foot']}件 / マッチング返し {reply_breakdown['matching']}件"
+      f" / タイプ返し {reply_breakdown['type']}件\n"
+      f"疲労: 休憩なし{score['loops_since_rest']}ループ ({score['p_fatigue']}pt)\n"
+      f"環境: {env_parts} ({score['p_env']}pt)\n\n"
+      f"ここから {rest_min}分間、{name} のハッピーメールの操作をすべて止めます"
+      f"（メールチェックも止めます。PCMAX と他のキャラは続行）。\n"
+      f"（{score['at'].strftime('%Y-%m-%d %H:%M:%S')}）"
+    )
+    try:
+      func.send_mail(body, mail_info, f"happymail BANリスク 🔴 {name} ({port})")
+      print(f"[ban_risk] {name} のデンジャー通知メールを送信しました")
+    except Exception as e_mail:
+      print(f"[ban_risk] ⚠️ {name} のデンジャー通知メールの送信に失敗（休憩は実施）: {type(e_mail).__name__}: {e_mail}")
+  elif score["total"] > ban_risk.REST_THRESHOLD:
+    rest_min = ban_risk.rest_minutes()
+    until = now + timedelta(minutes=rest_min)
+    happy_rest[name] = {"until": until, "kind": "rest"}
+    happy_loops[name] = 0
+    print(f"😴[happy] {name} のスコア {score['total']} が休憩ライン {ban_risk.REST_THRESHOLD}点を超えたので、"
+          f"{until.strftime('%H:%M')} まで（{rest_min}分）返信系・足跡付けを休みます"
+          f"（メールチェックと PCMAX・他のキャラは続行）")
+  else:
+    happy_loops[name] = happy_loops.get(name, 0) + 1
+  return score
 
 
 def order_happy_steps(steps):
@@ -322,14 +494,18 @@ def order_happy_steps(steps):
   return steps
 
 
-def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, resting=False):
+def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, now, happy_report=None, happy_foot_counter=None, happy_reply_counters=None, happy_exchange_users=None, happy_rest=None, happy_env_by_name=None):
   """ハッピーメールのタブを巡回して メールチェック・タイプ返し/足跡返し・タイプ付け/足跡付け を行う。
 
   タブごとに、まずトップでキャラ名を読み、3つの処理を毎回シャッフルした順番で行う。
   ときどき「見るだけの寄り道」（happymail.wander_browse）も順番のどこかに混ぜる。
 
-  resting=True（BANリスクスコアが休憩ラインを超えた後の休憩中）は、メールチェック
-  （届いたメールの確認と返信）だけ行い、返信系・足跡付けは休む（本人の指示 2026-12-16）。
+  休憩はキャラごと（happy_rest。happy_rest_state を参照）:
+    "rest"（BANリスクスコアが休憩ラインを超えた後）: メールチェック（届いたメールの確認と返信）
+            だけ行い、返信系・足跡付けは休む（本人の指示 2026-12-16）。
+    "danger"（デンジャーゾーンに入った後）: そのキャラは何もしない。
+  happy_env_by_name: この周に休憩なしで回したキャラ → そのタブの環境チェック結果
+                     （ban_risk.collect_env）。呼び出し元がこれでキャラごとのスコアを出す。
 
   PCMAX のタブ巡回が終わったあと、同じループ内から呼ばれる。
   タイプ返し・マッチング返し・足跡返しは happymail.return_footpoint() が内包しており、
@@ -352,6 +528,10 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
     happy_reply_counters = {"matching": {}, "type": {}, "foot": {}}
   if happy_exchange_users is None:
     happy_exchange_users = {}
+  if happy_rest is None:
+    happy_rest = {}
+  if happy_env_by_name is None:
+    happy_env_by_name = {}
   if not happy_chara_by_name:
     return
   handles = driver.window_handles
@@ -408,6 +588,14 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
       print(f"[happy] キャラデータに {name} が見つかりません（タブをスキップ）")
       continue
     print(f"~~~~~~~~~~~ハッピーメール:{name}~~~~~{now.strftime('%m-%d %H:%M:%S')}~~~~~~~~~~")
+    # キャラごとの休憩（BANリスクスコアで決まる）
+    rest_kind = happy_rest_state(happy_rest, name, datetime.now())
+    if rest_kind == "danger":
+      print(f"🔴[happy] {name} デンジャー休憩中（{happy_rest[name]['until'].strftime('%H:%M')} まで）— このキャラは何もしません")
+      continue
+    resting = rest_kind == "rest"
+    if resting:
+      print(f"😴[happy] {name} 休憩中（{happy_rest[name]['until'].strftime('%H:%M')} まで）— メールチェックだけ行います")
     stats = happy_report.setdefault(name, dict({k: 0 for k in HAPPY_METRIC_KEYS}, check_date=None))
 
     login_id = chara["login_id"]
@@ -565,12 +753,17 @@ def process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cn
         happymail.human_sleep(0.8, 3.0)  # 次の処理へ移る前の一拍
       step()
 
+    # BANリスクスコアの [環境] は、このキャラのタブで採る（休憩中のキャラはスコアを測らない）
+    if not resting:
+      happy_env_by_name[name] = ban_risk.collect_env(driver)
+
     happymail.human_sleep(1.5, 4.0)
   print("💌💌💌<<<<<<<ハッピーメール巡回終了>>>>>>>>💌💌💌")
 
 
 def main_syori():
-  PORT = parse_port()
+  PORT, rf_daily_limit = parse_cli()
+  print(f"[PCMAX] 足跡返し: {pcmax_rf_describe(rf_daily_limit)}")
   user_data = func.get_user_data()
   user_mail_info = [
     user_data['user'][0]['user_email'],
@@ -729,11 +922,9 @@ def main_syori():
   happy_reply_counters = {"matching": {}, "type": {}, "foot": {}}
   # 本日やり取りした相手（BANリスクスコアの [メール] 用）{name: {"date", "users": set}}
   happy_exchange_users = {}
-  # --- BAN リスクスコアリングの状態（widget/ban_risk.py）---
-  loops_since_rest = 0      # 休憩なしで続いている連続ループ数（疲労点）
-  danger_notified = False   # デンジャーゾーンの通知メール送信済みフラグ
-  rest_until = None         # 休憩終了時刻（datetime or None）
-  happy_rest_until = None   # スコアが休憩ライン(30点)を超えたときの、ハッピーメールだけの休憩終了時刻
+  # --- BAN リスクスコアリングの状態（widget/ban_risk.py。スコアも休憩もキャラごと）---
+  happy_loops = {}          # {name: 休憩なしで続いている連続ループ数}（疲労点）
+  happy_rest = {}           # {name: {"until": datetime, "kind": "rest" | "danger"}}
   # 6時間進捗報告を全ポート分まとめて1通で送るための集計（widget/progress_report.py）
   progress = progress_report.ProgressAggregator("pcmax", PORT, "PCMAX 6時間の進捗報告")
   # ハッピーメール版の進捗報告（PCMAX と同じ仕組み・同じ締め時刻で別メールにする）
@@ -979,32 +1170,15 @@ def main_syori():
               except Exception as e:
                 print(f"{name}❌ fstメール送信  の操作でエラー: {e}")
                 traceback.print_exc()  
-              if roll_cnt % 6 == 0:   
-                print(f"🏃‍♀️rfメール送信開始 送信数:{returnfoot_cnt}") 
-                try:
-                  rf_cnt = pcmax_2.return_footmessage(name, driver, return_foot_message, returnfoot_cnt, mail_img, unread_user, two_messages_flug, mail_info=mail_info, use_ai_intro=i.get("rf_ai_intro_flug", True))
-                  report_dict[name]["rf"] = report_dict[name]["rf"] + rf_cnt
-                  one_hour_report_dict[name]["rf"] = one_hour_report_dict[name]["rf"] + rf_cnt
-                  print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
-                except Exception as e:
-                  print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
-                  print(driver.current_url)
-                  print(f"{name}❌ rfメール送信失敗: {type(e).__name__} → {str(e)}")
-                  print(traceback.format_exc())
-          else:
-            if 6 <= now.hour < 23:  
-              print(f"🏃‍♀️rfメール送信開始 送信上限:{returnfoot_cnt}") 
-              rf_cnt = 0
-              try:
-                rf_cnt = pcmax_2.return_footmessage(name, driver, return_foot_message, returnfoot_cnt, mail_img, unread_user, two_messages_flug, mail_info=mail_info, use_ai_intro=i.get("rf_ai_intro_flug", True))
+              if roll_cnt % 6 == 0:
+                rf_cnt = run_pcmax_return_foot(name, driver, i, return_foot_message, returnfoot_cnt, mail_img, unread_user, two_messages_flug, mail_info, rf_daily_limit)
                 report_dict[name]["rf"] = report_dict[name]["rf"] + rf_cnt
                 one_hour_report_dict[name]["rf"] = one_hour_report_dict[name]["rf"] + rf_cnt
-                print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
-              except Exception as e:
-                print(f"rfメール送信終了　送信数{rf_cnt}🏃‍♀️")
-                print(driver.current_url)
-                print(f"{name}❌ rfメール送信失敗: {type(e).__name__} → {str(e)}")
-                print(traceback.format_exc())
+          else:
+            if 6 <= now.hour < 23:
+              rf_cnt = run_pcmax_return_foot(name, driver, i, return_foot_message, returnfoot_cnt, mail_img, unread_user, two_messages_flug, mail_info, rf_daily_limit)
+              report_dict[name]["rf"] = report_dict[name]["rf"] + rf_cnt
+              one_hour_report_dict[name]["rf"] = one_hour_report_dict[name]["rf"] + rf_cnt
               try:
                 # if random.random() < 0.2:
                   print(f"🐾🐾🐾🐾足跡付け開始(make_footprint) {footprint_count}件 いいかも{iikamo_cnt}件🐾🐾🐾🐾")
@@ -1078,16 +1252,11 @@ def main_syori():
     progress.flush(mail_info)
 
     # --- ハッピーメール巡回（PCMAXのタブ巡回が終わってから）---
-    # スコアが休憩ライン（30点）を超えた後の休憩中は、メールチェック（届いたメールの確認と返信）
-    # だけ行い、返信系・足跡付けは休む（本人の指示 2026-12-16）。PCMAX は上でいつも通り回っている。
-    happy_resting = bool(happy_rest_until and datetime.now() < happy_rest_until)
-    if happy_resting:
-      print(f"😴[happy] 休憩中（{happy_rest_until.strftime('%H:%M')} まで）— メールチェックだけ行います")
-    elif happy_rest_until:
-      happy_rest_until = None
-      print("😴[happy] 休憩終了 — 返信系・足跡付けも再開します")
+    # 休憩はキャラごと（happy_rest）。休憩中のキャラはメールチェックだけ、デンジャー休憩中の
+    # キャラは何もしない。PCMAX は上でいつも通り回っている。
+    happy_env_by_name = {}  # この周に休憩なしで回したキャラ → そのタブの環境チェック結果
     try:
-      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, resting=happy_resting)
+      process_happymail_tabs(driver, wait, happy_chara_by_name, mail_info, roll_cnt, datetime.now(), happy_report_dict, happy_foot_counter, happy_reply_counters, happy_exchange_users, happy_rest=happy_rest, happy_env_by_name=happy_env_by_name)
     except Exception as e:
       print(f"❌ ハッピーメール巡回でエラー: {type(e).__name__}: {e}")
       traceback.print_exc()
@@ -1111,90 +1280,21 @@ def main_syori():
         happy_send_flug = True
     happy_progress.flush(mail_info)
 
-    # --- BAN リスクスコアリング（毎ループのターミナル出力）＋デンジャーゾーン検知 ---
-    # 足跡/メールはキャラ合算、予算も在籍キャラ数で按分（ポート単位の見積もり）。
-    _today_risk = datetime.now().date()
-    _n_chara = max(1, len(happy_chara_by_name))
-    foot_used_total = happy_today_total(happy_foot_counter, _today_risk)
-    # [メール] = 本日やり取りしたユーザー数（こちらの送信に返信してきた相手）
-    exchange_total = happy_exchange_total(happy_exchange_users, _today_risk)
-    # [返信] = タイプ返し・足跡返し・マッチング返しの件数（表示のみ）
-    reply_breakdown = {k: happy_today_total(c, _today_risk) for k, c in happy_reply_counters.items()}
-    score = None
-    if happy_resting:
-      # 休憩中はメールチェックだけの軽い周なので測らない（休憩の延長判定もしない。休憩明けから測り直す）
-      print(f"[ban_risk] ハッピーメール休憩中のためスコア計算はお休み（{happy_rest_until.strftime('%H:%M')} まで）")
-    else:
+    # --- BAN リスクスコアリング（キャラごと。毎ループのターミナル出力）＋休憩の判定 ---
+    # この周に休憩なしで回したキャラだけ測る。休憩中のキャラは測らない（休憩明けから測り直す）。
+    # 休憩ライン・デンジャーを超えたキャラだけが休憩に入る（happy_score_and_rest）。
+    for _name_r, _env_r in happy_env_by_name.items():
       try:
-        score = ban_risk.evaluate(
-          driver,
-          foot_used=foot_used_total,
-          foot_budget=HAPPY_FOOT_DAILY_BUDGET * _n_chara,
-          msg_used=exchange_total,
-          msg_limit=HAPPY_EXCHANGE_DAILY_LIMIT * _n_chara,
-          loops_since_rest=loops_since_rest,
-          reply_breakdown=reply_breakdown,
-        )
-        ban_risk.print_report(score)
+        happy_score_and_rest(driver, _name_r, _env_r, happy_rest, happy_loops, happy_foot_counter,
+                             happy_reply_counters, happy_exchange_users, mail_info, PORT)
       except Exception as e:
-        print(f"[ban_risk] スコアリング失敗（続行）: {type(e).__name__}: {e}")
-        score = None
-
-    if score and score["level"] == "DANGER":
-      # デンジャーゾーン → 通知メール1通＋完全休憩（45〜90分、操作しない）
-      if not danger_notified:
-        danger_notified = True
-        rest_min = ban_risk.rest_minutes()
-        rest_until = datetime.now() + timedelta(minutes=rest_min)
-        env_parts = " | ".join(f"{lbl}={'OK' if ok else val}" for lbl, ok, val in score["env_items"])
-        body = (
-          f"BANリスクスコアがデンジャーゾーンに達しました。\n\n"
-          f"ポート: {PORT}\n"
-          f"総合スコア: {score['total']}（DANGER≥{ban_risk.DANGER_THRESHOLD}）\n"
-          f"足跡: {score['foot_used']}/{score['foot_budget']}件 ({score['p_foot']}pt)\n"
-          f"メール(やり取りしたユーザー): {score['msg_used']}/{score['msg_limit']}人 ({score['p_msg']}pt)\n"
-          f"返信: 足跡返し {reply_breakdown['foot']}件 / マッチング返し {reply_breakdown['matching']}件"
-          f" / タイプ返し {reply_breakdown['type']}件\n"
-          f"疲労: 休憩なし{score['loops_since_rest']}ループ ({score['p_fatigue']}pt)\n"
-          f"環境: {env_parts} ({score['p_env']}pt)\n\n"
-          f"ここから {rest_min}分間、すべての操作を停止して休憩します。\n"
-          f"（{score['at'].strftime('%Y-%m-%d %H:%M:%S')}）"
-        )
-        try:
-          func.send_mail(body, mail_info, f"happymail BANリスク 🔴 {PORT}")
-          print(f"[ban_risk] デンジャー通知メールを送信しました")
-        except Exception as e_mail:
-          print(f"[ban_risk] ⚠️ デンジャー通知メールの送信に失敗（休憩は実施）: {type(e_mail).__name__}: {e_mail}")
-      # --- 休憩待ち: rest_until まで何もせず眠る（進捗報告の flush のみ）---
-      if rest_until and datetime.now() < rest_until:
-        remain_min = (rest_until - datetime.now()).total_seconds() / 60
-        print(f"😴 デンジャー休憩に突入: {rest_until.strftime('%H:%M')} まで（約{remain_min:.0f}分）操作停止")
-        while datetime.now() < rest_until:
-          _sleep_s = min(30, max(1.0, (rest_until - datetime.now()).total_seconds()))
-          time.sleep(_sleep_s)
-          progress.flush(mail_info)
-          happy_progress.flush(mail_info)
-        loops_since_rest = 0
-        danger_notified = False
-        rest_until = None
-        print("😴 休憩終了 — 再開します")
-    else:
-      # デンジャーを抜けたら通知フラグをリセット（次のゾーン侵入でもう1回送れる）
-      danger_notified = False
-      # 休憩ライン（30点）超え → ハッピーメールの返信系・足跡付けを休む
-      # （メールチェックと PCMAX は続行・通知メールなし）
-      if score and score["total"] > ban_risk.REST_THRESHOLD:
-        rest_min = ban_risk.rest_minutes()
-        happy_rest_until = datetime.now() + timedelta(minutes=rest_min)
-        loops_since_rest = 0
-        print(f"😴[happy] スコア {score['total']} が休憩ライン {ban_risk.REST_THRESHOLD}点を超えたので、"
-              f"{happy_rest_until.strftime('%H:%M')} まで（{rest_min}分）返信系・足跡付けを休みます"
-              f"（メールチェックと PCMAX は続行）")
-
-    # 疲労点（休憩なしの連続ループ数）は、ハッピーメールを回した周だけ数える
-    # （休憩中の周・休憩に入った周は数えない）
-    if not happy_resting and happy_rest_until is None:
-      loops_since_rest += 1
+        print(f"[ban_risk] {_name_r} のスコアリング失敗（続行）: {type(e).__name__}: {e}")
+    if happy_rest:
+      _now_r = datetime.now()
+      _resting = [f"{n}（{'全停止' if r['kind'] == 'danger' else '休憩'} {r['until'].strftime('%H:%M')}まで）"
+                  for n, r in happy_rest.items() if _now_r < r["until"]]
+      if _resting:
+        print(f"😴[happy] 休憩中のキャラ: {', '.join(_resting)}")
 
     # 1ループの長さを毎回 570〜630 秒でばらつかせる（ぴったり600秒周期だと機械的に見えるため）
     loop_target_sec = random.uniform(570, 630)

@@ -1,6 +1,7 @@
 """BAN リスク・スコアリング（毎ループのターミナル出力＋デンジャーゾーン検知）。
 
-各ループで以下を計測して 0〜100+ の総合スコアを出す:
+ハッピーメールのキャラごとに、各ループで以下を計測して 0〜100+ の総合スコアを出す
+（休憩もキャラごと。本人の指示 2026-12-28）:
 
   [足跡]   本日の足跡付け実績 / 予算        … 最大40点（主犯候補: 件数シグネチャ）
   [メール] 本日やり取りしたユーザー数 / 目安 … 最大30点
@@ -12,13 +13,14 @@
 レベル:
   < 40        🟢 SAFE
   40 〜 69    🟡 CAUTION
-  >= 70       🔴 DANGER → 通知メール＋45〜90分の完全休憩（呼び出し元が実施）
+  >= 70       🔴 DANGER → 通知メール＋そのキャラのハッピーメール操作を45〜90分すべて止める
+              （メールチェックも止める。PCMAX と他のキャラは続行。呼び出し元が実施）
 
 休憩ライン:
-  > 30        😴 ハッピーメールの返信系・足跡付けを45〜90分休む（メールチェックと PCMAX は続行・
-              通知メールなし。呼び出し元が実施）
+  > 30        😴 そのキャラのハッピーメールの返信系・足跡付けを45〜90分休む（メールチェックと
+              PCMAX・他のキャラは続行・通知メールなし。呼び出し元が実施）
 
-環境チェックは driver の現在のタブで JS を1回だけ実行する（負荷軽微）。
+環境チェックはそのキャラのタブで JS を1回だけ実行する（負荷軽微）。
 """
 import sys
 import time
@@ -80,16 +82,22 @@ def collect_env(driver):
       return None
 
 
+_ENV_NOT_GIVEN = object()
+
+
 def evaluate(driver, foot_used=0, foot_budget=1, msg_used=0, msg_limit=1,
-             loops_since_rest=0, reply_breakdown=None):
+             loops_since_rest=0, reply_breakdown=None, env=_ENV_NOT_GIVEN):
     """全項目を評価して dict を返す。
 
-    foot_used / foot_budget : 本日の足跡付け実績と予算（キャラ合算 or 最悪のキャラ）
-    msg_used / msg_limit    : 本日やり取りしたユーザー数と目安人数
-    loops_since_rest        : 休憩なしで続いているループ数
+    foot_used / foot_budget : 本日の足跡付け実績と予算（キャラ1人分）
+    msg_used / msg_limit    : 本日やり取りしたユーザー数と目安人数（キャラ1人分）
+    loops_since_rest        : 休憩なしで続いているループ数（キャラ1人分）
     reply_breakdown         : 本日の返信件数 {"matching", "type", "foot"}（表示のみ・スコアには影響しない）
+    env                     : そのキャラのタブで collect_env() した結果。渡さなければ driver の
+                              現在のタブで採る（None は「採れなかった」扱い）
     """
-    env = collect_env(driver)
+    if env is _ENV_NOT_GIVEN:
+      env = collect_env(driver)
 
     foot_ratio = (foot_used / foot_budget) if foot_budget else 0.0
     msg_ratio = (msg_used / msg_limit) if msg_limit else 0.0
@@ -148,13 +156,14 @@ def evaluate(driver, foot_used=0, foot_budget=1, msg_used=0, msg_limit=1,
     }
 
 
-def print_report(score):
-    """1ループ分のスコアをターミナルに出力する。"""
+def print_report(score, name=None):
+    """1ループ分のスコアをターミナルに出力する。name はキャラ名（見出しに出す）。"""
     s = score
     icon = {"SAFE": "🟢", "CAUTION": "🟡", "DANGER": "🔴"}[s["level"]]
     line = "─" * 62
+    who = f"［{name}］" if name else ""
     _safe_print(line)
-    _safe_print(f"📊 BANリスクスコア  {s['at'].strftime('%H:%M:%S')}   "
+    _safe_print(f"📊 BANリスクスコア{who}  {s['at'].strftime('%H:%M:%S')}   "
           f"TOTAL: {s['total']} / 休憩>{REST_THRESHOLD} / DANGER≥{DANGER_THRESHOLD}  →  {icon} {s['level']}")
     _safe_print(f" [足跡]   {s['foot_used']}/{s['foot_budget']}件  {_bar(s['foot_ratio'])}"
           f"  {s['p_foot']:5.1f}pt (max40)")
@@ -176,9 +185,9 @@ def print_report(score):
     else:
       _safe_print(" [環境]   (取得失敗)")
     if s["level"] == "DANGER":
-      _safe_print(" 🔴 デンジャーゾーン → 通知メール送信＋休憩突入")
+      _safe_print(" 🔴 デンジャーゾーン → 通知メール送信＋このキャラのハッピーメールを全部止めて休憩")
     elif s["total"] > REST_THRESHOLD:
-      _safe_print(f" 😴 休憩ライン（{REST_THRESHOLD}点）超え → ハッピーメールはメールチェックだけにして休憩")
+      _safe_print(f" 😴 休憩ライン（{REST_THRESHOLD}点）超え → このキャラはメールチェックだけにして休憩")
     elif s["level"] == "CAUTION":
       _safe_print(" 🟡 注意ゾーン（監視継続）")
     _safe_print(line)
